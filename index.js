@@ -38,7 +38,7 @@ const pool = new Pool({
   ssl: { rejectUnauthorized: false },
   max: 5,
   idleTimeoutMillis: 30000,
-  connectionTimeoutMillis: 10000,
+  connectionTimeoutMillis: 15000,
 });
 
 pool.on('error', (err) => {
@@ -52,6 +52,9 @@ const processedUpdates = new Set();
 const MAX_PROCESSED_UPDATES = 500;
 
 const EDIT_PAGE_SIZE = 8;
+
+let migrationDone = false;
+let migrationInFlight = null;
 
 const ACCOUNT_META = {
   cash: { label: 'كاش منزلي', icon: '💵' },
@@ -87,51 +90,126 @@ const MAIN_KEYBOARD = {
 };
 
 /* =========================================================
-   ترقية قاعدة البيانات تلقائياً وبأمان (Idempotent Migration v3)
+   ترقية قاعدة البيانات تلقائياً وبأمان (Self-Healing Migration v3.1)
    ========================================================= */
 
+async function ensureMigrated() {
+  if (migrationDone) return true;
+  if (!migrationInFlight) {
+    migrationInFlight = runMigrations().finally(() => {
+      migrationInFlight = null;
+    });
+  }
+  return migrationInFlight;
+}
+
 async function runMigrations() {
-  const client = await pool.connect();
   try {
-    await client.query('BEGIN');
+    // 1) إضافة الأعمدة الجديدة بشكل مستقل حتى لا تُلغى أبداً إذا تعثر إدراج بيانات لاحقاً
+    await pool.query('ALTER TABLE categories ADD COLUMN IF NOT EXISTS quick_items TEXT[] DEFAULT ARRAY[]::TEXT[]');
+    await pool.query('ALTER TABLE categories ADD COLUMN IF NOT EXISTS require_note BOOLEAN DEFAULT FALSE');
+    await pool.query('ALTER TABLE categories ADD COLUMN IF NOT EXISTS is_active BOOLEAN DEFAULT TRUE');
+    await pool.query('UPDATE categories SET is_active = TRUE WHERE is_active IS NULL');
 
-    await client.query('ALTER TABLE categories ADD COLUMN IF NOT EXISTS quick_items TEXT[] DEFAULT ARRAY[]::TEXT[]');
-    await client.query('ALTER TABLE categories ADD COLUMN IF NOT EXISTS require_note BOOLEAN DEFAULT FALSE');
-    await client.query('ALTER TABLE categories ADD COLUMN IF NOT EXISTS is_active BOOLEAN DEFAULT TRUE');
-
-    // تعطيل البنود المجمّعة القديمة للفواتير فقط في واجهة الاختيار (دون حذفها حفاظاً على السجلات القديمة)
-    await client.query(
+    // 2) تعطيل السورتات المجمّعة القديمة للفواتير في واجهة الاختيار فقط (دون حذفها حفاظاً على السجلات القديمة)
+    await pool.query(
       `UPDATE categories
        SET is_active = FALSE
        WHERE category_name = 'الفواتير والمرافق والاتصالات'
          AND sort_name IN ('مرافق أساسية (كهرباء/غاز/مياه)', 'اتصالات وإنترنت منزلي')`
     );
 
+    // 3) فحص بنية جدول categories ديناميكياً لتمرير أي أعمدة إضافية إجبارية (NOT NULL) تلقائياً
+    const colInfoRes = await pool.query(
+      `SELECT column_name, data_type, udt_name, is_nullable, column_default, is_identity
+       FROM information_schema.columns
+       WHERE table_schema = 'public' AND table_name = 'categories'`
+    );
+
+    const baseCols = new Set([
+      'id',
+      'category_name',
+      'sort_name',
+      'default_expense_type',
+      'quick_items',
+      'require_note',
+      'is_active',
+    ]);
+
+    const extraRequiredCols = colInfoRes.rows.filter(
+      (c) =>
+        !baseCols.has(c.column_name) &&
+        c.is_nullable === 'NO' &&
+        !c.column_default &&
+        c.is_identity !== 'YES'
+    );
+
+    // اكتشاف اسم العمود الفعلي لـ expense_type في حال اختلف
+    const allColNames = new Set(colInfoRes.rows.map((c) => c.column_name));
+    const hasDefaultExpType = allColNames.has('default_expense_type');
+
     const newBills = [
-      ['الفواتير والمرافق والاتصالات', 'كهرباء', 'fixed_essential', ['شحن عداد كهرباء', 'فاتورة كهرباء شهرية'], false],
-      ['الفواتير والمرافق والاتصالات', 'غاز', 'fixed_essential', ['فاتورة غاز طبيعي', 'أنبوبة بوتاجاز'], false],
-      ['الفواتير والمرافق والاتصالات', 'مياه', 'fixed_essential', ['فاتورة مياه', 'مياه شرب / قوارير'], false],
-      ['الفواتير والمرافق والاتصالات', 'إنترنت منزلي', 'fixed_essential', ['تجديد الإنترنت المنزلي', 'باقة إنترنت إضافية'], false],
-      ['الفواتير والمرافق والاتصالات', 'موبايل واتصالات', 'fixed_essential', ['شحن / باقة موبايل', 'فاتورة تليفون أرضي'], false],
-      ['الفواتير والمرافق والاتصالات', 'خدمات وصيانة عمارة', 'fixed_essential', ['صيانة عمارة / أسانسير', 'نظافة / بواب'], false],
+      ['bill_elec', 'الفواتير والمرافق والاتصالات', 'كهرباء', 'fixed_essential', ['شحن عداد كهرباء', 'فاتورة كهرباء شهرية'], false],
+      ['bill_gas', 'الفواتير والمرافق والاتصالات', 'غاز', 'fixed_essential', ['فاتورة غاز طبيعي', 'أنبوبة بوتاجاز'], false],
+      ['bill_water', 'الفواتير والمرافق والاتصالات', 'مياه', 'fixed_essential', ['فاتورة مياه', 'مياه شرب / قوارير'], false],
+      ['bill_net', 'الفواتير والمرافق والاتصالات', 'إنترنت منزلي', 'fixed_essential', ['تجديد الإنترنت المنزلي', 'باقة إنترنت إضافية'], false],
+      ['bill_mob', 'الفواتير والمرافق والاتصالات', 'موبايل واتصالات', 'fixed_essential', ['شحن / باقة موبايل', 'فاتورة تليفون أرضي'], false],
+      ['bill_bldg', 'الفواتير والمرافق والاتصالات', 'خدمات وصيانة عمارة', 'fixed_essential', ['صيانة عمارة / أسانسير', 'نظافة / بواب'], false],
     ];
 
-    for (const [catName, sortName, expType, quickItems, reqNote] of newBills) {
-      await client.query(
-        `INSERT INTO categories (category_name, sort_name, default_expense_type, quick_items, require_note, is_active)
-         SELECT $1, $2, $3, $4::text[], $5, TRUE
-         WHERE NOT EXISTS (
-           SELECT 1 FROM categories WHERE category_name = $1 AND sort_name = $2
-         )`,
-        [catName, sortName, expType, quickItems, reqNote]
-      );
-      await client.query(
-        `UPDATE categories
-         SET quick_items = $3::text[], require_note = $4, is_active = TRUE
-         WHERE category_name = $1 AND sort_name = $2
-           AND (quick_items IS NULL OR cardinality(quick_items) = 0)`,
-        [catName, sortName, quickItems, reqNote]
-      );
+    for (let idx = 0; idx < newBills.length; idx++) {
+      const [slug, catName, sortName, expType, quickItems, reqNote] = newBills[idx];
+      try {
+        const existsRes = await pool.query(
+          'SELECT id FROM categories WHERE category_name = $1 AND sort_name = $2 LIMIT 1',
+          [catName, sortName]
+        );
+
+        if (existsRes.rows.length === 0) {
+          const cols = ['category_name', 'sort_name'];
+          const vals = [catName, sortName];
+
+          if (hasDefaultExpType) {
+            cols.push('default_expense_type');
+            vals.push(expType);
+          }
+          cols.push('quick_items', 'require_note', 'is_active');
+          vals.push(quickItems, reqNote, true);
+
+          for (const extra of extraRequiredCols) {
+            cols.push(extra.column_name);
+            const dt = (extra.data_type || '').toLowerCase();
+            if (dt === 'array') {
+              vals.push(quickItems);
+            } else if (dt.includes('int') || dt === 'numeric' || dt === 'real' || dt === 'double precision') {
+              vals.push(100 + idx);
+            } else if (dt === 'boolean') {
+              vals.push(true);
+            } else if (dt === 'json' || dt === 'jsonb') {
+              vals.push(JSON.stringify(quickItems));
+            } else if (dt.includes('timestamp') || dt === 'date') {
+              vals.push(new Date());
+            } else {
+              vals.push(extra.column_name.includes('code') || extra.column_name.includes('slug') ? slug : sortName);
+            }
+          }
+
+          const quotedCols = cols.map((c) => '"' + c.split('"').join('') + '"').join(', ');
+          const placeholders = vals.map((_, i) => `$${i + 1}`).join(', ');
+          await pool.query(`INSERT INTO categories (${quotedCols}) VALUES (${placeholders})`, vals);
+        } else {
+          await pool.query(
+            `UPDATE categories
+             SET quick_items = CASE WHEN quick_items IS NULL OR cardinality(quick_items) = 0 THEN $2::text[] ELSE quick_items END,
+                 require_note = $3,
+                 is_active = TRUE
+             WHERE id = $1`,
+            [existsRes.rows[0].id, quickItems, reqNote]
+          );
+        }
+      } catch (rowErr) {
+        console.error(`Migration v3.1 row warning (${sortName}):`, rowErr.message);
+      }
     }
 
     const sortConfigs = [
@@ -156,7 +234,7 @@ async function runMigrations() {
     ];
 
     for (const [sortName, quickItems, reqNote] of sortConfigs) {
-      await client.query(
+      await pool.query(
         `UPDATE categories
          SET quick_items = CASE WHEN quick_items IS NULL OR cardinality(quick_items) = 0 THEN $2::text[] ELSE quick_items END,
              require_note = $3
@@ -165,13 +243,12 @@ async function runMigrations() {
       );
     }
 
-    await client.query('COMMIT');
-    console.log('Database migration v3 verified successfully.');
+    migrationDone = true;
+    console.log('Database migration v3.1 verified successfully.');
+    return true;
   } catch (err) {
-    await client.query('ROLLBACK');
-    console.error('Migration v3 failed:', err.message);
-  } finally {
-    client.release();
+    console.error('Migration v3.1 failed:', err.message);
+    return false;
   }
 }
 
@@ -293,9 +370,31 @@ async function tgCall(method, payload = {}) {
     if (method === 'editMessageText' && String(data.description || '').includes('message is not modified')) {
       return null;
     }
-    throw new Error(`Telegram API error (${method}): ${JSON.stringify(data)}`);
+    throw new Error(`Telegram API error (${method}): ${data.description || JSON.stringify(data)}`);
   }
   return data.result;
+}
+
+// تعديل رسالة قائمة مع fallback آمن لإرسال رسالة جديدة إذا تعذر تعديل الرسالة القديمة
+async function editOrSend(chatId, messageId, text, replyMarkup = undefined) {
+  const extra = replyMarkup ? { reply_markup: replyMarkup } : {};
+  if (messageId) {
+    try {
+      return await tgCall('editMessageText', {
+        chat_id: chatId,
+        message_id: messageId,
+        text,
+        ...extra,
+      });
+    } catch (err) {
+      const msg = String(err.message || '');
+      if (msg.includes("message can't be edited") || msg.includes('message to edit not found')) {
+        return tgCall('sendMessage', { chat_id: chatId, text, ...extra });
+      }
+      throw err;
+    }
+  }
+  return tgCall('sendMessage', { chat_id: chatId, text, ...extra });
 }
 
 async function sendMessage(chatId, text, extra = {}) {
@@ -333,11 +432,18 @@ function detectAccountCode(text, fallback = 'cash') {
   return fallback;
 }
 
-// جلب الأصناف المقترحة لسورت معين (أكثر الأصناف استخداماً سابقاً + الأصناف الجاهزة)
+function parseEntityId(raw) {
+  const s = String(raw || '').trim();
+  if (!s) return null;
+  if (/^\d+$/.test(s)) return s;
+  if (/^[0-9a-fA-F-]{8,36}$/.test(s)) return s;
+  return null;
+}
+
 async function getSuggestedItemsForCategory(categoryId) {
   const [catRes, recentRes] = await Promise.all([
     pool.query(
-      'SELECT id, category_name, sort_name, default_expense_type, quick_items, require_note FROM categories WHERE id = $1',
+      'SELECT id, category_name, sort_name, default_expense_type, COALESCE(quick_items, ARRAY[]::TEXT[]) AS quick_items, COALESCE(require_note, FALSE) AS require_note FROM categories WHERE id = $1',
       [categoryId]
     ),
     pool.query(
@@ -403,7 +509,7 @@ async function startInteractiveExpense(chatId) {
 
 async function showCategorySelection(chatId, messageId, accCode) {
   const res = await pool.query(
-    'SELECT DISTINCT category_name FROM categories WHERE is_active = TRUE ORDER BY category_name'
+    'SELECT DISTINCT category_name FROM categories WHERE COALESCE(is_active, TRUE) = TRUE ORDER BY category_name'
   );
   const rows = res.rows;
   const keyboard = [];
@@ -416,23 +522,23 @@ async function showCategorySelection(chatId, messageId, accCode) {
   }
   keyboard.push([{ text: '❌ إلغاء', callback_data: 'wiz_cancel' }]);
 
-  await tgCall('editMessageText', {
-    chat_id: chatId,
-    message_id: messageId,
-    text: `الحساب: ${accountLabel(accCode)}\nالخطوة 2 — اختر الفئة الرئيسية للمصروف:`,
-    reply_markup: { inline_keyboard: keyboard },
-  });
+  await editOrSend(
+    chatId,
+    messageId,
+    `الحساب: ${accountLabel(accCode)}\nالخطوة 2 — اختر الفئة الرئيسية للمصروف:`,
+    { inline_keyboard: keyboard }
+  );
 }
 
 async function showSortSelection(chatId, messageId, accCode, catIndex) {
   const catRes = await pool.query(
-    'SELECT DISTINCT category_name FROM categories WHERE is_active = TRUE ORDER BY category_name'
+    'SELECT DISTINCT category_name FROM categories WHERE COALESCE(is_active, TRUE) = TRUE ORDER BY category_name'
   );
   const chosenCat = catRes.rows[catIndex]?.category_name;
   if (!chosenCat) return;
 
   const sortRes = await pool.query(
-    'SELECT id, sort_name FROM categories WHERE category_name = $1 AND is_active = TRUE ORDER BY id',
+    'SELECT id, sort_name FROM categories WHERE category_name = $1 AND COALESCE(is_active, TRUE) = TRUE ORDER BY id',
     [chosenCat]
   );
 
@@ -454,12 +560,12 @@ async function showSortSelection(chatId, messageId, accCode, catIndex) {
     { text: '❌ إلغاء', callback_data: 'wiz_cancel' },
   ]);
 
-  await tgCall('editMessageText', {
-    chat_id: chatId,
-    message_id: messageId,
-    text: `الحساب: ${accountLabel(accCode)}\nالفئة: ${chosenCat}\nاختر البند التفصيلي:`,
-    reply_markup: { inline_keyboard: keyboard },
-  });
+  await editOrSend(
+    chatId,
+    messageId,
+    `الحساب: ${accountLabel(accCode)}\nالفئة: ${chosenCat}\nاختر البند التفصيلي:`,
+    { inline_keyboard: keyboard }
+  );
 }
 
 async function showQuickItemOrAmountPrompt(chatId, messageId, accCode, categoryId) {
@@ -483,17 +589,17 @@ async function showQuickItemOrAmountPrompt(chatId, messageId, accCode, categoryI
       { text: '❌ إلغاء', callback_data: 'wiz_cancel' },
     ]);
 
-    await tgCall('editMessageText', {
-      chat_id: chatId,
-      message_id: messageId,
-      text: [
+    await editOrSend(
+      chatId,
+      messageId,
+      [
         `الحساب: ${accountLabel(accCode)}`,
         `البند: ${cat.category_name} -> ${cat.sort_name}`,
         '',
         'الخطوة 3 — اختر الصنف التفصيلي أو اضغط «صنف آخر»:',
       ].join('\n'),
-      reply_markup: { inline_keyboard: keyboard },
-    });
+      { inline_keyboard: keyboard }
+    );
     return;
   }
 
@@ -527,13 +633,8 @@ async function promptExpenseAmount(chatId, messageId, accCode, cat, selectedItem
     lines.push('', 'الخطوة الأخيرة — اكتب المبلغ بالأرقام الآن (ومعاه اسم الصنف اختيارياً، مثل: 150 أو 150 طماطم وخيار):');
   }
 
-  await tgCall('editMessageText', {
-    chat_id: chatId,
-    message_id: messageId,
-    text: lines.join('\n'),
-    reply_markup: {
-      inline_keyboard: [[{ text: '❌ إلغاء', callback_data: 'wiz_cancel' }]],
-    },
+  await editOrSend(chatId, messageId, lines.join('\n'), {
+    inline_keyboard: [[{ text: '❌ إلغاء', callback_data: 'wiz_cancel' }]],
   });
 }
 
@@ -562,11 +663,7 @@ async function showEditableExpensesList(chatId, page = 0, editMessageId = null) 
     const emptyText = safePage === 0
       ? '✏️ لا توجد مصروفات مسجلة حتى الآن لتعديلها.'
       : 'لا توجد مصروفات أقدم في هذه الصفحة.';
-    if (editMessageId) {
-      await tgCall('editMessageText', { chat_id: chatId, message_id: editMessageId, text: emptyText });
-    } else {
-      await sendMessage(chatId, emptyText);
-    }
+    await editOrSend(chatId, editMessageId, emptyText);
     return;
   }
 
@@ -583,27 +680,13 @@ async function showEditableExpensesList(chatId, page = 0, editMessageId = null) 
   keyboard.push([{ text: '❌ إغلاق', callback_data: 'wiz_cancel' }]);
 
   const text = `✏️ اختر المصروف الذي تريد تعديله أو إعادة تصنيفه (صفحة ${safePage + 1}):`;
-
-  if (editMessageId) {
-    await tgCall('editMessageText', {
-      chat_id: chatId,
-      message_id: editMessageId,
-      text,
-      reply_markup: { inline_keyboard: keyboard },
-    });
-  } else {
-    await tgCall('sendMessage', {
-      chat_id: chatId,
-      text,
-      reply_markup: { inline_keyboard: keyboard },
-    });
-  }
+  await editOrSend(chatId, editMessageId, text, { inline_keyboard: keyboard });
 }
 
 async function fetchExpenseDetail(expId) {
   const res = await pool.query(
     `SELECT e.id, e.amount, e.item_name, e.expense_type, e.month_key, e.spent_at, e.category_id, e.account_id,
-            c.category_name, c.sort_name, c.is_active AS cat_is_active,
+            c.category_name, c.sort_name, COALESCE(c.is_active, TRUE) AS cat_is_active,
             a.code AS acc_code, a.name AS acc_name
      FROM expenses e
      JOIN categories c ON c.id = e.category_id
@@ -617,12 +700,7 @@ async function fetchExpenseDetail(expId) {
 async function showExpenseEditCard(chatId, expId, editMessageId = null, statusBanner = null) {
   const exp = await fetchExpenseDetail(expId);
   if (!exp) {
-    const missingText = 'هذا المصروف غير موجود أو تم حذفه مسبقاً.';
-    if (editMessageId) {
-      await tgCall('editMessageText', { chat_id: chatId, message_id: editMessageId, text: missingText });
-    } else {
-      await sendMessage(chatId, missingText);
-    }
+    await editOrSend(chatId, editMessageId, 'هذا المصروف غير موجود أو تم حذفه مسبقاً.');
     return;
   }
 
@@ -660,25 +738,12 @@ async function showExpenseEditCard(chatId, expId, editMessageId = null, statusBa
     ],
   };
 
-  if (editMessageId) {
-    await tgCall('editMessageText', {
-      chat_id: chatId,
-      message_id: editMessageId,
-      text: lines.join('\n'),
-      reply_markup: replyMarkup,
-    });
-  } else {
-    await tgCall('sendMessage', {
-      chat_id: chatId,
-      text: lines.join('\n'),
-      reply_markup: replyMarkup,
-    });
-  }
+  await editOrSend(chatId, editMessageId, lines.join('\n'), replyMarkup);
 }
 
 async function showEditCategoryPicker(chatId, messageId, expId) {
   const res = await pool.query(
-    'SELECT DISTINCT category_name FROM categories WHERE is_active = TRUE ORDER BY category_name'
+    'SELECT DISTINCT category_name FROM categories WHERE COALESCE(is_active, TRUE) = TRUE ORDER BY category_name'
   );
   const rows = res.rows;
   const keyboard = [];
@@ -691,23 +756,23 @@ async function showEditCategoryPicker(chatId, messageId, expId) {
   }
   keyboard.push([{ text: '⬅️ رجوع لبطاقة المصروف', callback_data: `ed_open:${expId}` }]);
 
-  await tgCall('editMessageText', {
-    chat_id: chatId,
-    message_id: messageId,
-    text: `🏷️ تعديل تصنيف المصروف (#${expId}) — اختر الفئة الرئيسية الجديدة:`,
-    reply_markup: { inline_keyboard: keyboard },
-  });
+  await editOrSend(
+    chatId,
+    messageId,
+    `🏷️ تعديل تصنيف المصروف (#${expId}) — اختر الفئة الرئيسية الجديدة:`,
+    { inline_keyboard: keyboard }
+  );
 }
 
 async function showEditSortPicker(chatId, messageId, expId, catIdx) {
   const catRes = await pool.query(
-    'SELECT DISTINCT category_name FROM categories WHERE is_active = TRUE ORDER BY category_name'
+    'SELECT DISTINCT category_name FROM categories WHERE COALESCE(is_active, TRUE) = TRUE ORDER BY category_name'
   );
   const chosenCat = catRes.rows[catIdx]?.category_name;
   if (!chosenCat) return;
 
   const sortRes = await pool.query(
-    'SELECT id, sort_name FROM categories WHERE category_name = $1 AND is_active = TRUE ORDER BY id',
+    'SELECT id, sort_name FROM categories WHERE category_name = $1 AND COALESCE(is_active, TRUE) = TRUE ORDER BY id',
     [chosenCat]
   );
 
@@ -724,12 +789,12 @@ async function showEditSortPicker(chatId, messageId, expId, catIdx) {
     { text: '⬅️ البطاقة', callback_data: `ed_open:${expId}` },
   ]);
 
-  await tgCall('editMessageText', {
-    chat_id: chatId,
-    message_id: messageId,
-    text: `🏷️ الفئة الجديدة: ${chosenCat}\nاختر البند التفصيلي:`,
-    reply_markup: { inline_keyboard: keyboard },
-  });
+  await editOrSend(
+    chatId,
+    messageId,
+    `🏷️ الفئة الجديدة: ${chosenCat}\nاختر البند التفصيلي:`,
+    { inline_keyboard: keyboard }
+  );
 }
 
 async function showEditItemPicker(chatId, messageId, expId) {
@@ -753,29 +818,29 @@ async function showEditItemPicker(chatId, messageId, expId) {
     { text: '✅ إبقاء الاسم الحالي', callback_data: `ed_open:${expId}` },
   ]);
 
-  await tgCall('editMessageText', {
-    chat_id: chatId,
-    message_id: messageId,
-    text: [
+  await editOrSend(
+    chatId,
+    messageId,
+    [
       `📝 تعديل اسم الصنف للمصروف (#${expId})`,
       `• البند الحالي: ${exp.category_name} -> ${exp.sort_name}`,
       `• الاسم الحالي: ${exp.item_name}`,
       '',
       'اختر صنفاً سريعاً أو اضغط للكتابة اليدوية:',
     ].join('\n'),
-    reply_markup: { inline_keyboard: keyboard },
-  });
+    { inline_keyboard: keyboard }
+  );
 }
 
 async function showEditAccountPicker(chatId, messageId, expId) {
   const exp = await fetchExpenseDetail(expId);
   if (!exp) return;
 
-  await tgCall('editMessageText', {
-    chat_id: chatId,
-    message_id: messageId,
-    text: `💳 تغيير حساب المصروف (#${expId} — ${formatMoney(exp.amount)})\nالحساب الحالي: ${accountLabel(exp.acc_code)}\nاختر الحساب الصحيح:`,
-    reply_markup: {
+  await editOrSend(
+    chatId,
+    messageId,
+    `💳 تغيير حساب المصروف (#${expId} — ${formatMoney(exp.amount)})\nالحساب الحالي: ${accountLabel(exp.acc_code)}\nاختر الحساب الصحيح:`,
+    {
       inline_keyboard: [
         [
           { text: '💵 كاش منزلي', callback_data: `ed_accset:${expId}:cash` },
@@ -786,8 +851,8 @@ async function showEditAccountPicker(chatId, messageId, expId) {
           { text: '⬅️ رجوع', callback_data: `ed_open:${expId}` },
         ],
       ],
-    },
-  });
+    }
+  );
 }
 
 async function applyExpenseCategoryChange(chatId, messageId, expId, newCategoryId) {
@@ -832,17 +897,17 @@ async function applyExpenseCategoryChange(chatId, messageId, expId, newCategoryI
         { text: '✅ إبقاء الاسم الحالي', callback_data: `ed_open:${expId}` },
       ]);
 
-      await tgCall('editMessageText', {
-        chat_id: chatId,
-        message_id: messageId,
-        text: [
+      await editOrSend(
+        chatId,
+        messageId,
+        [
           `✅ تم نقل المصروف (#${expId}) إلى: ${cat.category_name} -> ${cat.sort_name}`,
           `الاسم الحالي: ${exp.item_name}`,
           '',
           'هل تريد أيضاً تحديث اسم الصنف؟',
         ].join('\n'),
-        reply_markup: { inline_keyboard: keyboard },
-      });
+        { inline_keyboard: keyboard }
+      );
     } else {
       await showExpenseEditCard(
         chatId,
@@ -949,14 +1014,16 @@ async function applyExpenseAccountChange(chatId, messageId, expId, newAccCode) {
       return;
     }
 
-    if (newAcc.id === exp.account_id) {
+    if (String(newAcc.id) === String(exp.account_id)) {
       await client.query('ROLLBACK');
       await showExpenseEditCard(chatId, exp.id, messageId, 'الحساب المختار هو نفس الحساب الحالي.');
       return;
     }
 
-    const accIds = [exp.account_id, newAcc.id].sort((a, b) => a - b);
-    await client.query('SELECT id FROM accounts WHERE id = ANY($1::int[]) ORDER BY id FOR UPDATE', [accIds]);
+    await client.query('SELECT id FROM accounts WHERE id IN ($1, $2) ORDER BY id FOR UPDATE', [
+      exp.account_id,
+      newAcc.id,
+    ]);
 
     await client.query('UPDATE accounts SET current_balance = current_balance + $1 WHERE id = $2', [exp.amount, exp.account_id]);
     await client.query('UPDATE accounts SET current_balance = current_balance - $1 WHERE id = $2', [exp.amount, newAcc.id]);
@@ -1016,12 +1083,12 @@ async function showIncomeSourceSelection(chatId, messageId, accCode) {
     { text: '❌ إلغاء', callback_data: 'wiz_cancel' },
   ]);
 
-  await tgCall('editMessageText', {
-    chat_id: chatId,
-    message_id: messageId,
-    text: `الحساب: ${accountLabel(accCode)}\nالخطوة 2 من 3 — اختر مصدر الدخل:`,
-    reply_markup: { inline_keyboard: keyboard },
-  });
+  await editOrSend(
+    chatId,
+    messageId,
+    `الحساب: ${accountLabel(accCode)}\nالخطوة 2 من 3 — اختر مصدر الدخل:`,
+    { inline_keyboard: keyboard }
+  );
 }
 
 async function startInteractiveTransfer(chatId) {
@@ -1057,12 +1124,12 @@ async function showTransferToSelection(chatId, messageId, fromCode) {
   }
   keyboard.push([{ text: '❌ إلغاء', callback_data: 'wiz_cancel' }]);
 
-  await tgCall('editMessageText', {
-    chat_id: chatId,
-    message_id: messageId,
-    text: `من حساب: ${accountLabel(fromCode)}\nالخطوة 2 من 3 — اختر الحساب المستقبِل للتحويل:`,
-    reply_markup: { inline_keyboard: keyboard },
-  });
+  await editOrSend(
+    chatId,
+    messageId,
+    `من حساب: ${accountLabel(fromCode)}\nالخطوة 2 من 3 — اختر الحساب المستقبِل للتحويل:`,
+    { inline_keyboard: keyboard }
+  );
 }
 
 /* =========================================================
@@ -1221,7 +1288,7 @@ async function saveTransferTransaction({ chatId, fromCode, toCode, amount, reaso
     const fromAcc = accs.rows.find((a) => a.code === fromCode);
     const toAcc = accs.rows.find((a) => a.code === toCode);
 
-    if (!fromAcc || !toAcc || fromAcc.id === toAcc.id) {
+    if (!fromAcc || !toAcc || String(fromAcc.id) === String(toAcc.id)) {
       await client.query('ROLLBACK');
       await sendMessage(chatId, 'تأكد من تحديد حساب مصدر وحساب وجهة مختلفين.');
       return;
@@ -1286,7 +1353,7 @@ async function sendHelp(chatId) {
   await sendMessage(
     chatId,
     [
-      '🏠 نظام إدارة مصاريف المنزل (النسخة التفصيلية v3)',
+      '🏠 نظام إدارة مصاريف المنزل (النسخة التفصيلية v3.1)',
       `التاريخ: ${now.dateKey} | الشهر المحاسبي: ${now.monthKey} (توقيت القاهرة)`,
       '',
       'الأزرار الرئيسية:',
@@ -1478,11 +1545,7 @@ async function showSummaryCategoriesMenu(chatId, messageId, monthKey) {
   );
 
   if (res.rows.length === 0) {
-    await tgCall('editMessageText', {
-      chat_id: chatId,
-      message_id: messageId,
-      text: `لا توجد مصروفات مسجلة في شهر ${monthKey}.`,
-    });
+    await editOrSend(chatId, messageId, `لا توجد مصروفات مسجلة في شهر ${monthKey}.`);
     return;
   }
 
@@ -1498,12 +1561,12 @@ async function showSummaryCategoriesMenu(chatId, messageId, monthKey) {
   });
   keyboard.push([{ text: '❌ إغلاق', callback_data: 'ed_done' }]);
 
-  await tgCall('editMessageText', {
-    chat_id: chatId,
-    message_id: messageId,
-    text: `🔍 تفصيل مصروفات شهر ${monthKey} (الإجمالي: ${formatMoney(grandTotal)})\nاضغط على أي فئة لعرض بنودها التفصيلية:`,
-    reply_markup: { inline_keyboard: keyboard },
-  });
+  await editOrSend(
+    chatId,
+    messageId,
+    `🔍 تفصيل مصروفات شهر ${monthKey} (الإجمالي: ${formatMoney(grandTotal)})\nاضغط على أي فئة لعرض بنودها التفصيلية:`,
+    { inline_keyboard: keyboard }
+  );
 }
 
 async function showSummaryCategoryDetail(chatId, messageId, monthKey, catIdx) {
@@ -1563,18 +1626,13 @@ async function showSummaryCategoryDetail(chatId, messageId, monthKey, catIdx) {
     }
   }
 
-  await tgCall('editMessageText', {
-    chat_id: chatId,
-    message_id: messageId,
-    text: lines.join('\n'),
-    reply_markup: {
-      inline_keyboard: [
-        [
-          { text: '⬅️ كل الفئات', callback_data: `sum_cats:${monthKey}` },
-          { text: '✏️ تعديل مصروف', callback_data: 'ed_list:0' },
-        ],
+  await editOrSend(chatId, messageId, lines.join('\n'), {
+    inline_keyboard: [
+      [
+        { text: '⬅️ كل الفئات', callback_data: `sum_cats:${monthKey}` },
+        { text: '✏️ تعديل مصروف', callback_data: 'ed_list:0' },
       ],
-    },
+    ],
   });
 }
 
@@ -1659,24 +1717,18 @@ async function handleCallbackQuery(cq) {
   }
 
   try {
+    await ensureMigrated();
+
     if (data === 'wiz_cancel') {
       clearSession(chatId);
-      await tgCall('editMessageText', {
-        chat_id: chatId,
-        message_id: messageId,
-        text: 'تم إلغاء العملية.',
-      });
+      await editOrSend(chatId, messageId, 'تم إلغاء العملية.');
       await tgCall('answerCallbackQuery', { callback_query_id: cq.id });
       return;
     }
 
     if (data === 'ed_done') {
       clearSession(chatId);
-      await tgCall('editMessageText', {
-        chat_id: chatId,
-        message_id: messageId,
-        text: '✅ تم إغلاق شاشة التعديل.',
-      });
+      await editOrSend(chatId, messageId, '✅ تم إغلاق شاشة التعديل.');
       await tgCall('answerCallbackQuery', { callback_query_id: cq.id });
       return;
     }
@@ -1704,14 +1756,17 @@ async function handleCallbackQuery(cq) {
 
     if (data.startsWith('wiz_sort:')) {
       const [, accCode, categoryIdRaw] = data.split(':');
-      await showQuickItemOrAmountPrompt(chatId, messageId, accCode, parseInt(categoryIdRaw, 10));
+      const categoryId = parseEntityId(categoryIdRaw);
+      if (!categoryId) return;
+      await showQuickItemOrAmountPrompt(chatId, messageId, accCode, categoryId);
       await tgCall('answerCallbackQuery', { callback_query_id: cq.id });
       return;
     }
 
     if (data.startsWith('wiz_item:')) {
       const [, accCode, categoryIdRaw, itemKey] = data.split(':');
-      const categoryId = parseInt(categoryIdRaw, 10);
+      const categoryId = parseEntityId(categoryIdRaw);
+      if (!categoryId) return;
       const { cat, items } = await getSuggestedItemsForCategory(categoryId);
       if (!cat) {
         await tgCall('answerCallbackQuery', { callback_query_id: cq.id, text: 'البند غير موجود' });
@@ -1734,14 +1789,19 @@ async function handleCallbackQuery(cq) {
 
     if (data.startsWith('ed_open:')) {
       clearSession(chatId);
-      const expId = parseInt(data.split(':')[1], 10);
+      const expId = parseEntityId(data.split(':')[1]);
+      if (!expId) {
+        await tgCall('answerCallbackQuery', { callback_query_id: cq.id, text: 'معرّف المصروف غير صالح' });
+        return;
+      }
       await showExpenseEditCard(chatId, expId, messageId);
       await tgCall('answerCallbackQuery', { callback_query_id: cq.id });
       return;
     }
 
     if (data.startsWith('ed_cat:')) {
-      const expId = parseInt(data.split(':')[1], 10);
+      const expId = parseEntityId(data.split(':')[1]);
+      if (!expId) return;
       await showEditCategoryPicker(chatId, messageId, expId);
       await tgCall('answerCallbackQuery', { callback_query_id: cq.id });
       return;
@@ -1749,20 +1809,26 @@ async function handleCallbackQuery(cq) {
 
     if (data.startsWith('ed_cidx:')) {
       const [, expIdRaw, catIdxRaw] = data.split(':');
-      await showEditSortPicker(chatId, messageId, parseInt(expIdRaw, 10), parseInt(catIdxRaw, 10));
+      const expId = parseEntityId(expIdRaw);
+      if (!expId) return;
+      await showEditSortPicker(chatId, messageId, expId, parseInt(catIdxRaw, 10));
       await tgCall('answerCallbackQuery', { callback_query_id: cq.id });
       return;
     }
 
     if (data.startsWith('ed_sort:')) {
       const [, expIdRaw, newCatIdRaw] = data.split(':');
-      await applyExpenseCategoryChange(chatId, messageId, parseInt(expIdRaw, 10), parseInt(newCatIdRaw, 10));
+      const expId = parseEntityId(expIdRaw);
+      const newCatId = parseEntityId(newCatIdRaw);
+      if (!expId || !newCatId) return;
+      await applyExpenseCategoryChange(chatId, messageId, expId, newCatId);
       await tgCall('answerCallbackQuery', { callback_query_id: cq.id, text: 'تم تحديث التصنيف' });
       return;
     }
 
     if (data.startsWith('ed_item:')) {
-      const expId = parseInt(data.split(':')[1], 10);
+      const expId = parseEntityId(data.split(':')[1]);
+      if (!expId) return;
       await showEditItemPicker(chatId, messageId, expId);
       await tgCall('answerCallbackQuery', { callback_query_id: cq.id });
       return;
@@ -1770,7 +1836,8 @@ async function handleCallbackQuery(cq) {
 
     if (data.startsWith('ed_ipick:')) {
       const [, expIdRaw, idxRaw] = data.split(':');
-      const expId = parseInt(expIdRaw, 10);
+      const expId = parseEntityId(expIdRaw);
+      if (!expId) return;
       const exp = await fetchExpenseDetail(expId);
       if (!exp) {
         await tgCall('answerCallbackQuery', { callback_query_id: cq.id, text: 'المصروف غير موجود' });
@@ -1788,42 +1855,41 @@ async function handleCallbackQuery(cq) {
     }
 
     if (data.startsWith('ed_iman:')) {
-      const expId = parseInt(data.split(':')[1], 10);
+      const expId = parseEntityId(data.split(':')[1]);
+      if (!expId) return;
       setSession(chatId, { step: 'WAIT_EDIT_ITEM', expId });
-      await tgCall('editMessageText', {
-        chat_id: chatId,
-        message_id: messageId,
-        text: `✍️ اكتب الاسم / الوصف الجديد للمصروف (#${expId}) الآن (مثال: فاتورة كهرباء ديسمبر):`,
-        reply_markup: {
-          inline_keyboard: [[{ text: '⬅️ رجوع', callback_data: `ed_open:${expId}` }]],
-        },
-      });
+      await editOrSend(
+        chatId,
+        messageId,
+        `✍️ اكتب الاسم / الوصف الجديد للمصروف (#${expId}) الآن (مثال: فاتورة كهرباء ديسمبر):`,
+        { inline_keyboard: [[{ text: '⬅️ رجوع', callback_data: `ed_open:${expId}` }]] }
+      );
       await tgCall('answerCallbackQuery', { callback_query_id: cq.id });
       return;
     }
 
     if (data.startsWith('ed_amt:')) {
-      const expId = parseInt(data.split(':')[1], 10);
+      const expId = parseEntityId(data.split(':')[1]);
+      if (!expId) return;
       const exp = await fetchExpenseDetail(expId);
       if (!exp) {
         await tgCall('answerCallbackQuery', { callback_query_id: cq.id, text: 'المصروف غير موجود' });
         return;
       }
       setSession(chatId, { step: 'WAIT_EDIT_AMOUNT', expId });
-      await tgCall('editMessageText', {
-        chat_id: chatId,
-        message_id: messageId,
-        text: `💵 تعديل مبلغ المصروف (#${expId} — ${exp.item_name})\nالمبلغ الحالي: ${formatMoney(exp.amount)}\n\nاكتب المبلغ الجديد بالأرقام الآن (وسيُعدّل رصيد الحساب تلقائياً بالفرق):`,
-        reply_markup: {
-          inline_keyboard: [[{ text: '⬅️ رجوع', callback_data: `ed_open:${expId}` }]],
-        },
-      });
+      await editOrSend(
+        chatId,
+        messageId,
+        `💵 تعديل مبلغ المصروف (#${expId} — ${exp.item_name})\nالمبلغ الحالي: ${formatMoney(exp.amount)}\n\nاكتب المبلغ الجديد بالأرقام الآن (وسيُعدّل رصيد الحساب تلقائياً بالفرق):`,
+        { inline_keyboard: [[{ text: '⬅️ رجوع', callback_data: `ed_open:${expId}` }]] }
+      );
       await tgCall('answerCallbackQuery', { callback_query_id: cq.id });
       return;
     }
 
     if (data.startsWith('ed_acc:')) {
-      const expId = parseInt(data.split(':')[1], 10);
+      const expId = parseEntityId(data.split(':')[1]);
+      if (!expId) return;
       await showEditAccountPicker(chatId, messageId, expId);
       await tgCall('answerCallbackQuery', { callback_query_id: cq.id });
       return;
@@ -1831,7 +1897,9 @@ async function handleCallbackQuery(cq) {
 
     if (data.startsWith('ed_accset:')) {
       const [, expIdRaw, newAccCode] = data.split(':');
-      await applyExpenseAccountChange(chatId, messageId, parseInt(expIdRaw, 10), newAccCode);
+      const expId = parseEntityId(expIdRaw);
+      if (!expId) return;
+      await applyExpenseAccountChange(chatId, messageId, expId, newAccCode);
       await tgCall('answerCallbackQuery', { callback_query_id: cq.id, text: 'تم تحديث الحساب' });
       return;
     }
@@ -1873,13 +1941,8 @@ async function handleCallbackQuery(cq) {
         ? `المصدر: ${presetSource}\n\nالخطوة 3 من 3 — اكتب مبلغ الدخل بالأرقام الآن (مثل: 5000):`
         : 'الخطوة 3 من 3 — اكتب مبلغ الدخل وبجانبه اسم المصدر الآن (مثل: 3500 عمولة تصميم):';
 
-      await tgCall('editMessageText', {
-        chat_id: chatId,
-        message_id: messageId,
-        text: `الحساب: ${accountLabel(accCode)}\n${promptLine}`,
-        reply_markup: {
-          inline_keyboard: [[{ text: '❌ إلغاء', callback_data: 'wiz_cancel' }]],
-        },
+      await editOrSend(chatId, messageId, `الحساب: ${accountLabel(accCode)}\n${promptLine}`, {
+        inline_keyboard: [[{ text: '❌ إلغاء', callback_data: 'wiz_cancel' }]],
       });
       await tgCall('answerCallbackQuery', { callback_query_id: cq.id });
       return;
@@ -1901,29 +1964,28 @@ async function handleCallbackQuery(cq) {
         toCode,
       });
 
-      await tgCall('editMessageText', {
-        chat_id: chatId,
-        message_id: messageId,
-        text: [
+      await editOrSend(
+        chatId,
+        messageId,
+        [
           `من: ${accountLabel(fromCode)}`,
           `إلى: ${accountLabel(toCode)}`,
           '',
           'الخطوة 3 من 3 — اكتب مبلغ التحويل بالأرقام الآن (ويمكنك كتابة السبب اختيارياً، مثل: 2000 سحب مصروف البيت):',
         ].join('\n'),
-        reply_markup: {
-          inline_keyboard: [[{ text: '❌ إلغاء', callback_data: 'wiz_cancel' }]],
-        },
-      });
+        { inline_keyboard: [[{ text: '❌ إلغاء', callback_data: 'wiz_cancel' }]] }
+      );
       await tgCall('answerCallbackQuery', { callback_query_id: cq.id });
       return;
     }
 
     // --- Undo Operations ---
     if (data.startsWith('undo_exp:')) {
+      const expId = parseEntityId(data.split(':')[1]);
+      if (!expId) return;
       const client = await pool.connect();
       try {
         await client.query('BEGIN');
-        const expId = parseInt(data.split(':')[1], 10);
         const delRes = await client.query(
           'DELETE FROM expenses WHERE id = $1 RETURNING id, account_id, amount, item_name',
           [expId]
@@ -1937,11 +1999,11 @@ async function handleCallbackQuery(cq) {
         await client.query('UPDATE accounts SET current_balance = current_balance + $1 WHERE id = $2', [exp.amount, exp.account_id]);
         await client.query('COMMIT');
 
-        await tgCall('editMessageText', {
-          chat_id: chatId,
-          message_id: messageId,
-          text: `↩️ تم حذف المصروف (${formatMoney(exp.amount)} — ${exp.item_name}) وإرجاع المبلغ للحساب.`,
-        });
+        await editOrSend(
+          chatId,
+          messageId,
+          `↩️ تم حذف المصروف (${formatMoney(exp.amount)} — ${exp.item_name}) وإرجاع المبلغ للحساب.`
+        );
         await tgCall('answerCallbackQuery', { callback_query_id: cq.id, text: 'تم الحذف وإرجاع الرصيد' });
       } catch (e) {
         await client.query('ROLLBACK');
@@ -1953,10 +2015,11 @@ async function handleCallbackQuery(cq) {
     }
 
     if (data.startsWith('undo_inc:')) {
+      const incId = parseEntityId(data.split(':')[1]);
+      if (!incId) return;
       const client = await pool.connect();
       try {
         await client.query('BEGIN');
-        const incId = parseInt(data.split(':')[1], 10);
         const delRes = await client.query(
           'DELETE FROM income_entries WHERE id = $1 RETURNING id, account_id, amount, source_name',
           [incId]
@@ -1970,11 +2033,11 @@ async function handleCallbackQuery(cq) {
         await client.query('UPDATE accounts SET current_balance = current_balance - $1 WHERE id = $2', [inc.amount, inc.account_id]);
         await client.query('COMMIT');
 
-        await tgCall('editMessageText', {
-          chat_id: chatId,
-          message_id: messageId,
-          text: `↩️ تم إلغاء الدخل (${formatMoney(inc.amount)} — ${inc.source_name}) وخصم المبلغ من الحساب.`,
-        });
+        await editOrSend(
+          chatId,
+          messageId,
+          `↩️ تم إلغاء الدخل (${formatMoney(inc.amount)} — ${inc.source_name}) وخصم المبلغ من الحساب.`
+        );
         await tgCall('answerCallbackQuery', { callback_query_id: cq.id, text: 'تم الإلغاء وتحديث الرصيد' });
       } catch (e) {
         await client.query('ROLLBACK');
@@ -1986,10 +2049,11 @@ async function handleCallbackQuery(cq) {
     }
 
     if (data.startsWith('undo_tr:')) {
+      const trId = parseEntityId(data.split(':')[1]);
+      if (!trId) return;
       const client = await pool.connect();
       try {
         await client.query('BEGIN');
-        const trId = parseInt(data.split(':')[1], 10);
         const delRes = await client.query(
           'DELETE FROM transfers WHERE id = $1 RETURNING id, from_account_id, to_account_id, amount, transfer_reason',
           [trId]
@@ -2004,11 +2068,11 @@ async function handleCallbackQuery(cq) {
         await client.query('UPDATE accounts SET current_balance = current_balance - $1 WHERE id = $2', [tr.amount, tr.to_account_id]);
         await client.query('COMMIT');
 
-        await tgCall('editMessageText', {
-          chat_id: chatId,
-          message_id: messageId,
-          text: `↩️ تم إلغاء التحويل (${formatMoney(tr.amount)} — ${tr.transfer_reason}) وإعادة الأرصدة كما كانت.`,
-        });
+        await editOrSend(
+          chatId,
+          messageId,
+          `↩️ تم إلغاء التحويل (${formatMoney(tr.amount)} — ${tr.transfer_reason}) وإعادة الأرصدة كما كانت.`
+        );
         await tgCall('answerCallbackQuery', { callback_query_id: cq.id, text: 'تم الإلغاء وإعادة الأرصدة' });
       } catch (e) {
         await client.query('ROLLBACK');
@@ -2021,8 +2085,17 @@ async function handleCallbackQuery(cq) {
 
     await tgCall('answerCallbackQuery', { callback_query_id: cq.id });
   } catch (err) {
-    console.error('Callback error:', err);
-    await tgCall('answerCallbackQuery', { callback_query_id: cq.id, text: 'حدث خطأ غير متوقع', show_alert: true });
+    console.error(`Callback error [${data}]:`, err);
+    const shortReason = truncateText(err.message || 'غير معروف', 120);
+    try {
+      await tgCall('answerCallbackQuery', {
+        callback_query_id: cq.id,
+        text: `حدث خطأ: ${shortReason}`,
+        show_alert: true,
+      });
+    } catch (cbErr) {
+      console.error('Failed to answerCallbackQuery:', cbErr.message);
+    }
   }
 }
 
@@ -2051,6 +2124,8 @@ async function handleMessage(msg) {
     });
     return;
   }
+
+  await ensureMigrated();
 
   if (text === '/new' || text === '➕ تسجيل مصروف') {
     await startInteractiveExpense(chatId);
@@ -2160,7 +2235,7 @@ async function handleMessage(msg) {
         categoryId: session.categoryId,
         amount,
         itemName: finalItem,
-        rawMessage: `[Wizard v3] ${amount} ${finalItem} (${session.accCode})`,
+        rawMessage: `[Wizard v3.1] ${amount} ${finalItem} (${session.accCode})`,
       });
       return;
     }
@@ -2271,7 +2346,8 @@ function startHttpServer() {
       res.end(
         JSON.stringify({
           status: 'ok',
-          version: 'v3',
+          version: 'v3.1',
+          migrated: migrationDone,
           mode: WEBHOOK_BASE_URL ? 'webhook' : 'polling',
           timeCairo: getCairoNowParts().formattedNow,
         })
@@ -2331,7 +2407,7 @@ async function pollLoop() {
   }
 
   let offset = 0;
-  console.log('House expenses bot v3 running in LOCAL POLLING mode...');
+  console.log('House expenses bot v3.1 running in LOCAL POLLING mode...');
   while (true) {
     try {
       const updates = await tgCall('getUpdates', { offset, timeout: 30 });
@@ -2353,7 +2429,7 @@ async function registerWebhookWithRetry(webhookEndpoint, retries = 5) {
         url: webhookEndpoint,
         secret_token: WEBHOOK_SECRET,
       });
-      console.log(`House expenses bot v3 running in WEBHOOK mode: ${webhookEndpoint}`);
+      console.log(`House expenses bot v3.1 running in WEBHOOK mode: ${webhookEndpoint}`);
       return;
     } catch (err) {
       console.error(`setWebhook attempt ${attempt}/${retries} failed:`, err.message);
@@ -2381,7 +2457,7 @@ async function boot() {
   process.on('SIGTERM', () => shutdown('SIGTERM'));
   process.on('SIGINT', () => shutdown('SIGINT'));
 
-  await runMigrations();
+  await ensureMigrated();
 
   try {
     await setupBotCommands();
