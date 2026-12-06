@@ -15,7 +15,11 @@ const WEBHOOK_SECRET = crypto
   .digest('hex')
   .slice(0, 32);
 
-// حماية اختيارية: قائمة Chat IDs المسموح لها باستخدام البوت (مفصولة بفاصلة)
+const DASHBOARD_TOKEN_SECRET = crypto
+  .createHash('sha256')
+  .update(`dashboard-v32:${BOT_TOKEN || 'secret'}`)
+  .digest();
+
 const ALLOWED_CHAT_IDS = new Set(
   (process.env.ALLOWED_CHAT_IDS || '')
     .split(',')
@@ -78,16 +82,888 @@ const INCOME_PRESETS = [
   'مساهمة أسرية',
 ];
 
-const MAIN_KEYBOARD = {
-  keyboard: [
-    [{ text: '➕ تسجيل مصروف' }, { text: '💰 تسجيل دخل' }],
-    [{ text: '🔄 تحويل بين الحسابات' }, { text: '✏️ تعديل مصروف' }],
-    [{ text: '📊 ملخص الشهر' }, { text: '📅 مصروفات اليوم' }],
-    [{ text: '💳 الأرصدة' }, { text: '📜 آخر العمليات' }],
-  ],
-  resize_keyboard: true,
-  is_persistent: true,
-};
+function getMainKeyboard() {
+  const hasHttps = WEBHOOK_BASE_URL.startsWith('https://');
+  const dashboardBtn = hasHttps
+    ? { text: '📈 لوحة التحليل', web_app: { url: `${WEBHOOK_BASE_URL}/dashboard` } }
+    : { text: '📈 لوحة التحليل' };
+
+  return {
+    keyboard: [
+      [{ text: '➕ تسجيل مصروف' }, { text: '💰 تسجيل دخل' }],
+      [{ text: '🔄 تحويل بين الحسابات' }, { text: '✏️ تعديل مصروف' }],
+      [{ text: '📊 ملخص الشهر' }, dashboardBtn],
+      [{ text: '📅 مصروفات اليوم' }, { text: '💳 الأرصدة' }],
+      [{ text: '📜 آخر العمليات' }, { text: '❓ المساعدة' }],
+    ],
+    resize_keyboard: true,
+    is_persistent: true,
+  };
+}
+
+const DASHBOARD_HTML = `<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <title>لوحة تحليل مصاريف المنزل</title>
+  <script src="https://telegram.org/js/telegram-web-app.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.7/dist/chart.umd.min.js"></script>
+  <style>
+    :root {
+      --bg: var(--tg-theme-bg-color, #0f172a);
+      --card: var(--tg-theme-secondary-bg-color, #1e293b);
+      --text: var(--tg-theme-text-color, #f8fafc);
+      --muted: var(--tg-theme-hint-color, #94a3b8);
+      --accent: var(--tg-theme-button-color, #3b82f6);
+      --accent-text: var(--tg-theme-button-text-color, #ffffff);
+      --border: rgba(148, 163, 184, 0.16);
+      --good: #22c55e;
+      --warn: #f59e0b;
+      --bad: #ef4444;
+    }
+
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Tahoma, Arial, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      padding: 14px 12px 32px;
+      line-height: 1.5;
+      -webkit-tap-highlight-color: transparent;
+    }
+
+    .container {
+      max-width: 680px;
+      margin: 0 auto;
+    }
+
+    .header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      margin-bottom: 14px;
+    }
+
+    .title-wrap h1 {
+      font-size: 18px;
+      font-weight: 700;
+    }
+
+    .title-wrap p {
+      font-size: 12px;
+      color: var(--muted);
+    }
+
+    .month-select {
+      background: var(--card);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 8px 12px;
+      font-size: 14px;
+      font-weight: 600;
+      outline: none;
+    }
+
+    .kpi-grid {
+      display: grid;
+      grid-template-columns: repeat(2, 1fr);
+      gap: 10px;
+      margin-bottom: 14px;
+    }
+
+    .kpi-card {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 12px;
+    }
+
+    .kpi-label {
+      font-size: 12px;
+      color: var(--muted);
+      margin-bottom: 4px;
+    }
+
+    .kpi-value {
+      font-size: 17px;
+      font-weight: 700;
+      direction: ltr;
+      text-align: right;
+    }
+
+    .kpi-sub {
+      font-size: 11px;
+      color: var(--muted);
+      margin-top: 2px;
+    }
+
+    .val-good { color: var(--good); }
+    .val-bad { color: var(--bad); }
+    .val-warn { color: var(--warn); }
+
+    .tabs {
+      display: flex;
+      gap: 8px;
+      margin-bottom: 12px;
+      background: var(--card);
+      padding: 5px;
+      border-radius: 12px;
+      border: 1px solid var(--border);
+    }
+
+    .tab-btn {
+      flex: 1;
+      border: none;
+      background: transparent;
+      color: var(--muted);
+      font-size: 13px;
+      font-weight: 600;
+      padding: 8px 6px;
+      border-radius: 9px;
+      cursor: pointer;
+      transition: all 0.15s ease;
+    }
+
+    .tab-btn.active {
+      background: var(--accent);
+      color: var(--accent-text);
+    }
+
+    .panel {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 16px;
+      padding: 14px;
+      margin-bottom: 14px;
+    }
+
+    .panel-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      margin-bottom: 12px;
+    }
+
+    .panel-title {
+      font-size: 15px;
+      font-weight: 700;
+    }
+
+    .back-btn {
+      border: 1px solid var(--border);
+      background: transparent;
+      color: var(--text);
+      border-radius: 8px;
+      padding: 5px 10px;
+      font-size: 12px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+
+    .chart-wrap {
+      position: relative;
+      max-width: 290px;
+      height: 250px;
+      margin: 0 auto 10px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+
+    .chart-center {
+      position: absolute;
+      text-align: center;
+      pointer-events: none;
+      max-width: 130px;
+    }
+
+    .chart-center .cc-label {
+      font-size: 11px;
+      color: var(--muted);
+    }
+
+    .chart-center .cc-val {
+      font-size: 15px;
+      font-weight: 700;
+      direction: ltr;
+    }
+
+    .hint {
+      text-align: center;
+      font-size: 11px;
+      color: var(--muted);
+      margin-top: 4px;
+    }
+
+    table.analysis-table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 13px;
+    }
+
+    table.analysis-table th {
+      text-align: right;
+      font-size: 11px;
+      color: var(--muted);
+      padding: 6px 4px 8px;
+      border-bottom: 1px solid var(--border);
+      font-weight: 600;
+    }
+
+    table.analysis-table td {
+      padding: 10px 4px;
+      border-bottom: 1px solid var(--border);
+      vertical-align: middle;
+    }
+
+    table.analysis-table tr:last-child td {
+      border-bottom: none;
+    }
+
+    tr.clickable {
+      cursor: pointer;
+    }
+
+    tr.clickable:active {
+      opacity: 0.7;
+    }
+
+    .dot {
+      display: inline-block;
+      width: 10px;
+      height: 10px;
+      border-radius: 50%;
+      margin-left: 6px;
+      flex-shrink: 0;
+    }
+
+    .name-cell {
+      display: flex;
+      align-items: center;
+      font-weight: 600;
+    }
+
+    .num-cell {
+      direction: ltr;
+      text-align: left;
+      white-space: nowrap;
+      font-weight: 600;
+    }
+
+    .bar-bg {
+      width: 100%;
+      height: 6px;
+      background: rgba(148, 163, 184, 0.18);
+      border-radius: 99px;
+      overflow: hidden;
+      margin-top: 5px;
+    }
+
+    .bar-fill {
+      height: 100%;
+      border-radius: 99px;
+    }
+
+    .pct-badge {
+      font-size: 11px;
+      color: var(--muted);
+      font-weight: 600;
+    }
+
+    .alert-strip {
+      background: rgba(245, 158, 11, 0.14);
+      border: 1px solid rgba(245, 158, 11, 0.35);
+      color: var(--warn);
+      border-radius: 12px;
+      padding: 10px 12px;
+      font-size: 12px;
+      margin-bottom: 14px;
+    }
+
+    .tx-item {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 10px;
+      padding: 9px 0;
+      border-bottom: 1px solid var(--border);
+      font-size: 13px;
+    }
+
+    .tx-item:last-child { border-bottom: none; }
+
+    .tx-meta {
+      font-size: 11px;
+      color: var(--muted);
+    }
+
+    .status-box {
+      text-align: center;
+      padding: 36px 16px;
+      color: var(--muted);
+      font-size: 14px;
+    }
+
+    .hidden { display: none !important; }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <div class="header">
+      <div class="title-wrap">
+        <h1>📊 تحليل مصاريف المنزل</h1>
+        <p id="subDate">جاري التحميل...</p>
+      </div>
+      <select id="monthSelect" class="month-select"></select>
+    </div>
+
+    <div id="loadingBox" class="panel status-box">جاري تحميل بيانات الشهر من قاعدة البيانات...</div>
+    <div id="errorBox" class="panel status-box hidden"></div>
+
+    <div id="mainContent" class="hidden">
+      <div class="kpi-grid">
+        <div class="kpi-card">
+          <div class="kpi-label">إجمالي المصروفات</div>
+          <div class="kpi-value" id="kpiExpenses">0.00</div>
+          <div class="kpi-sub" id="kpiExpSub">0 عمليات</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label">الدخل التشغيلي</div>
+          <div class="kpi-value val-good" id="kpiIncome">0.00</div>
+          <div class="kpi-sub" id="kpiIncSub">0 عمليات</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label">صافي الفائض / العجز</div>
+          <div class="kpi-value" id="kpiSurplus">0.00</div>
+          <div class="kpi-sub" id="kpiSavingsRate">نسبة الادخار: 0%</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label">السيولة التشغيلية الحالية</div>
+          <div class="kpi-value" id="kpiLiquidity">0.00</div>
+          <div class="kpi-sub" id="kpiSavingsBox">المدخرات: 0.00</div>
+        </div>
+      </div>
+
+      <div id="leakAlert" class="alert-strip hidden"></div>
+
+      <div class="tabs">
+        <button class="tab-btn active" data-tab="categories">🏷️ الفئات</button>
+        <button class="tab-btn" data-tab="types">🧭 نوع الصرف</button>
+        <button class="tab-btn" data-tab="accounts">💳 الحسابات</button>
+      </div>
+
+      <div id="chartPanel" class="panel">
+        <div class="panel-header">
+          <div class="panel-title" id="chartTitle">توزيع المصروفات حسب الفئة</div>
+          <button id="drillBackBtn" class="back-btn hidden">⬅️ كل الفئات</button>
+        </div>
+        <div class="chart-wrap">
+          <canvas id="donutChart"></canvas>
+          <div id="svgFallback" class="hidden"></div>
+          <div class="chart-center">
+            <div class="cc-label" id="centerLabel">الإجمالي</div>
+            <div class="cc-val" id="centerValue">0 ج.م</div>
+          </div>
+        </div>
+        <div class="hint" id="chartHint">اضغط على أي شريحة في الدائرة أو صف في الجدول لعرض تفصيل البنود (كهرباء، غاز، مياه...)</div>
+      </div>
+
+      <div class="panel">
+        <div class="panel-header">
+          <div class="panel-title" id="tableTitle">جدول التحليل التفصيلي</div>
+        </div>
+        <div id="tableWrap"></div>
+      </div>
+
+      <div id="itemsPanel" class="panel hidden">
+        <div class="panel-header">
+          <div class="panel-title" id="itemsTitle">العمليات المسجلة في هذه الفئة</div>
+        </div>
+        <div id="itemsList"></div>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    (function () {
+      var tg = window.Telegram && window.Telegram.WebApp ? window.Telegram.WebApp : null;
+      if (tg) {
+        tg.ready();
+        tg.expand();
+      }
+
+      var PALETTE = [
+        '#3b82f6', '#10b981', '#f59e0b', '#ef4444',
+        '#8b5cf6', '#ec4899', '#06b6d4', '#84cc16',
+        '#f97316', '#6366f1', '#14b8a6', '#e11d48'
+      ];
+
+      var state = {
+        data: null,
+        tab: 'categories',
+        selectedCategory: null,
+        chart: null
+      };
+
+      var params = new URLSearchParams(window.location.search);
+      var initialMonth = params.get('month') || '';
+      var urlToken = params.get('t') || '';
+
+      function fmt(n) {
+        var num = Number(n || 0);
+        return num.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 }) + ' ج.م';
+      }
+
+      function esc(str) {
+        return String(str || '')
+          .replace(/&/g, '&amp;')
+          .replace(/</g, '&lt;')
+          .replace(/>/g, '&gt;')
+          .replace(/"/g, '&quot;');
+      }
+
+      function showError(msg) {
+        document.getElementById('loadingBox').classList.add('hidden');
+        document.getElementById('mainContent').classList.add('hidden');
+        var eb = document.getElementById('errorBox');
+        eb.textContent = msg;
+        eb.classList.remove('hidden');
+      }
+
+      function fetchAnalytics(monthKey) {
+        document.getElementById('loadingBox').classList.remove('hidden');
+        document.getElementById('errorBox').classList.add('hidden');
+        document.getElementById('mainContent').classList.add('hidden');
+
+        var qs = new URLSearchParams();
+        if (monthKey) qs.set('month', monthKey);
+        if (urlToken) qs.set('t', urlToken);
+
+        var headers = {};
+        if (tg && tg.initData) {
+          headers['X-Telegram-Init-Data'] = tg.initData;
+        }
+
+        fetch('/api/analytics?' + qs.toString(), { headers: headers })
+          .then(function (res) {
+            return res.json().then(function (body) {
+              if (!res.ok) throw new Error(body.error || ('HTTP ' + res.status));
+              return body;
+            });
+          })
+          .then(function (payload) {
+            state.data = payload;
+            state.selectedCategory = null;
+            renderMonthSelect(payload.availableMonths, payload.monthKey);
+            renderKPIs(payload);
+            renderActiveView();
+            document.getElementById('loadingBox').classList.add('hidden');
+            document.getElementById('mainContent').classList.remove('hidden');
+          })
+          .catch(function (err) {
+            showError('تعذر تحميل البيانات: ' + err.message + ' — افتح اللوحة من داخل بوت تليجرام.');
+          });
+      }
+
+      function renderMonthSelect(months, activeMonth) {
+        var sel = document.getElementById('monthSelect');
+        sel.innerHTML = '';
+        (months || [activeMonth]).forEach(function (m) {
+          var opt = document.createElement('option');
+          opt.value = m;
+          opt.textContent = m;
+          if (m === activeMonth) opt.selected = true;
+          sel.appendChild(opt);
+        });
+      }
+
+      function renderKPIs(d) {
+        var s = d.summary;
+        document.getElementById('subDate').textContent = 'شهر ' + d.monthKey + ' • توقيت القاهرة';
+        document.getElementById('kpiExpenses').textContent = fmt(s.totalExpenses);
+        var avgTxt = s.dailyAvg !== null ? (' • متوسط ' + fmt(s.dailyAvg) + '/يوم') : '';
+        document.getElementById('kpiExpSub').textContent = s.expCount + ' عملية' + avgTxt;
+
+        document.getElementById('kpiIncome').textContent = fmt(s.totalIncome);
+        document.getElementById('kpiIncSub').textContent = s.incCount + ' عملية دخل';
+
+        var surEl = document.getElementById('kpiSurplus');
+        surEl.textContent = fmt(s.netSurplus);
+        surEl.className = 'kpi-value ' + (s.netSurplus >= 0 ? 'val-good' : 'val-bad');
+        document.getElementById('kpiSavingsRate').textContent = 'نسبة الادخار: ' + s.savingsRate + '%';
+
+        document.getElementById('kpiLiquidity').textContent = fmt(s.operationalTotal);
+        document.getElementById('kpiSavingsBox').textContent = 'المدخرات: ' + fmt(s.savingsTotal);
+
+        var leakEl = document.getElementById('leakAlert');
+        if (s.leakCount > 0) {
+          leakEl.textContent = '⚠️ تسريبات مالية صغيرة محتملة هذا الشهر: ' + s.leakCount + ' عمليات بإجمالي ' + fmt(s.leakTotal);
+          leakEl.classList.remove('hidden');
+        } else {
+          leakEl.classList.add('hidden');
+        }
+      }
+
+      function renderSvgFallback(labels, values, colors) {
+        var fb = document.getElementById('svgFallback');
+        var canvas = document.getElementById('donutChart');
+        canvas.classList.add('hidden');
+        fb.classList.remove('hidden');
+
+        var total = values.reduce(function (a, b) { return a + b; }, 0);
+        if (total <= 0) {
+          fb.innerHTML = '<div class="status-box">لا توجد بيانات للعرض</div>';
+          return;
+        }
+
+        var r = 82;
+        var circ = 2 * Math.PI * r;
+        var offset = 0;
+        var circles = '';
+        for (var i = 0; i < values.length; i++) {
+          var frac = values[i] / total;
+          var dash = frac * circ;
+          circles += '<circle cx="110" cy="110" r="' + r + '" fill="transparent" stroke="' + colors[i] +
+            '" stroke-width="34" stroke-dasharray="' + dash + ' ' + (circ - dash) +
+            '" stroke-dashoffset="' + (-offset) + '" transform="rotate(-90 110 110)"></circle>';
+          offset += dash;
+        }
+        fb.innerHTML = '<svg width="220" height="220" viewBox="0 0 220 220">' + circles + '</svg>';
+      }
+
+      function renderDonut(labels, values, colors, centerLabel, centerVal, onSliceClick) {
+        document.getElementById('centerLabel').textContent = centerLabel;
+        document.getElementById('centerValue').textContent = centerVal;
+
+        if (state.chart) {
+          state.chart.destroy();
+          state.chart = null;
+        }
+
+        if (typeof window.Chart === 'undefined') {
+          renderSvgFallback(labels, values, colors);
+          return;
+        }
+
+        document.getElementById('svgFallback').classList.add('hidden');
+        var canvas = document.getElementById('donutChart');
+        canvas.classList.remove('hidden');
+
+        state.chart = new window.Chart(canvas.getContext('2d'), {
+          type: 'doughnut',
+          data: {
+            labels: labels,
+            datasets: [{
+              data: values,
+              backgroundColor: colors,
+              borderColor: 'rgba(15, 23, 42, 0.45)',
+              borderWidth: 2,
+              hoverOffset: 8
+            }]
+          },
+          options: {
+            responsive: true,
+            maintainAspectRatio: false,
+            cutout: '62%',
+            onClick: function (evt, elements) {
+              if (onSliceClick && elements && elements.length > 0) {
+                onSliceClick(elements[0].index);
+              }
+            },
+            plugins: {
+              legend: { display: false },
+              tooltip: {
+                rtl: true,
+                callbacks: {
+                  label: function (ctx) {
+                    var sum = ctx.dataset.data.reduce(function (a, b) { return a + b; }, 0);
+                    var pct = sum > 0 ? ((ctx.parsed / sum) * 100).toFixed(1) : '0.0';
+                    return ' ' + ctx.label + ': ' + fmt(ctx.parsed) + ' (' + pct + '%)';
+                  }
+                }
+              }
+            }
+          }
+        });
+      }
+
+      function renderActiveView() {
+        var d = state.data;
+        if (!d) return;
+
+        var backBtn = document.getElementById('drillBackBtn');
+        var chartPanel = document.getElementById('chartPanel');
+        var itemsPanel = document.getElementById('itemsPanel');
+        var hint = document.getElementById('chartHint');
+
+        if (state.tab === 'categories') {
+          if (d.categories.length === 0) {
+            chartPanel.classList.add('hidden');
+            itemsPanel.classList.add('hidden');
+            document.getElementById('tableTitle').textContent = 'توزيع المصروفات';
+            document.getElementById('tableWrap').innerHTML = '<div class="status-box">لا توجد مصروفات مسجلة في شهر ' + esc(d.monthKey) + ' حتى الآن.</div>';
+            return;
+          }
+
+          chartPanel.classList.remove('hidden');
+
+          if (state.selectedCategory) {
+            var cat = state.selectedCategory;
+            backBtn.classList.remove('hidden');
+            document.getElementById('chartTitle').textContent = 'تفصيل: ' + cat.category_name;
+            document.getElementById('tableTitle').textContent = 'بنود فئة «' + cat.category_name + '»';
+            hint.textContent = 'تفصيل دقيق لكل بند داخل هذه الفئة';
+
+            var sLabels = cat.sorts.map(function (x) { return x.sort_name; });
+            var sVals = cat.sorts.map(function (x) { return x.total; });
+            var sColors = cat.sorts.map(function (_, i) { return PALETTE[i % PALETTE.length]; });
+
+            renderDonut(sLabels, sVals, sColors, cat.category_name, fmt(cat.total), null);
+
+            var rowsHtml = cat.sorts.map(function (s, i) {
+              var col = PALETTE[i % PALETTE.length];
+              return '<tr>' +
+                '<td><div class="name-cell"><span class="dot" style="background:' + col + '"></span>' + esc(s.sort_name) + '</div>' +
+                '<div class="bar-bg"><div class="bar-fill" style="width:' + Math.min(100, s.pct) + '%;background:' + col + '"></div></div></td>' +
+                '<td style="text-align:center">' + s.count + '</td>' +
+                '<td class="num-cell">' + fmt(s.total) + '<div class="pct-badge">' + s.pct.toFixed(1) + '%</div></td>' +
+                '</tr>';
+            }).join('');
+
+            document.getElementById('tableWrap').innerHTML =
+              '<table class="analysis-table"><thead><tr><th>البند التفصيلي</th><th style="text-align:center">العدد</th><th style="text-align:left">المبلغ / النسبة</th></tr></thead><tbody>' +
+              rowsHtml + '</tbody></table>';
+
+            itemsPanel.classList.remove('hidden');
+            document.getElementById('itemsTitle').textContent = 'آخر العمليات داخل «' + cat.category_name + '» (' + cat.items.length + ')';
+            document.getElementById('itemsList').innerHTML = cat.items.map(function (it) {
+              return '<div class="tx-item">' +
+                '<div><strong>' + esc(it.item_name) + '</strong><div class="tx-meta">' + esc(it.date) + ' • ' + esc(it.sort_name) + ' • ' + esc(it.account_name) + '</div></div>' +
+                '<div class="num-cell">' + fmt(it.amount) + '</div>' +
+                '</div>';
+            }).join('');
+          } else {
+            backBtn.classList.add('hidden');
+            itemsPanel.classList.add('hidden');
+            document.getElementById('chartTitle').textContent = 'توزيع المصروفات حسب الفئة';
+            document.getElementById('tableTitle').textContent = 'جدول التحليل حسب الفئة (اضغط للتفصيل)';
+            hint.textContent = 'اضغط على أي شريحة في الدائرة أو صف في الجدول لعرض تفصيل البنود (كهرباء، غاز، مياه...)';
+
+            var labels = d.categories.map(function (c) { return c.category_name; });
+            var vals = d.categories.map(function (c) { return c.total; });
+            var colors = d.categories.map(function (_, i) { return PALETTE[i % PALETTE.length]; });
+
+            renderDonut(labels, vals, colors, 'إجمالي الصرف', fmt(d.summary.totalExpenses), function (idx) {
+              if (d.categories[idx]) {
+                state.selectedCategory = d.categories[idx];
+                renderActiveView();
+              }
+            });
+
+            var html = d.categories.map(function (c, i) {
+              var col = PALETTE[i % PALETTE.length];
+              return '<tr class="clickable" data-cat-idx="' + i + '">' +
+                '<td><div class="name-cell"><span class="dot" style="background:' + col + '"></span>' + esc(c.category_name) + ' ▾</div>' +
+                '<div class="bar-bg"><div class="bar-fill" style="width:' + Math.min(100, c.pct) + '%;background:' + col + '"></div></div></td>' +
+                '<td style="text-align:center">' + c.count + '</td>' +
+                '<td class="num-cell">' + fmt(c.total) + '<div class="pct-badge">' + c.pct.toFixed(1) + '%</div></td>' +
+                '</tr>';
+            }).join('');
+
+            document.getElementById('tableWrap').innerHTML =
+              '<table class="analysis-table"><thead><tr><th>الفئة الرئيسية</th><th style="text-align:center">العدد</th><th style="text-align:left">المبلغ / النسبة</th></tr></thead><tbody>' +
+              html + '</tbody></table>';
+
+            document.querySelectorAll('tr[data-cat-idx]').forEach(function (tr) {
+              tr.addEventListener('click', function () {
+                var idx = parseInt(tr.getAttribute('data-cat-idx'), 10);
+                if (d.categories[idx]) {
+                  state.selectedCategory = d.categories[idx];
+                  renderActiveView();
+                }
+              });
+            });
+          }
+          return;
+        }
+
+        if (state.tab === 'types') {
+          backBtn.classList.add('hidden');
+          itemsPanel.classList.add('hidden');
+          if (d.byExpenseType.length === 0) {
+            chartPanel.classList.add('hidden');
+            document.getElementById('tableTitle').textContent = 'التحليل حسب نوع الصرف';
+            document.getElementById('tableWrap').innerHTML = '<div class="status-box">لا توجد مصروفات مسجلة في هذا الشهر.</div>';
+            return;
+          }
+
+          chartPanel.classList.remove('hidden');
+          document.getElementById('chartTitle').textContent = 'أساسي أم كمالي؟ (توزيع نوع الصرف)';
+          document.getElementById('tableTitle').textContent = 'جدول مقارنة الأساسيات والكماليات';
+          hint.textContent = 'يساعدك على مراقبة نسبة الكماليات والطوارئ مقابل الأساسيات';
+
+          var tLabels = d.byExpenseType.map(function (t) { return t.label; });
+          var tVals = d.byExpenseType.map(function (t) { return t.total; });
+          var tColors = d.byExpenseType.map(function (_, i) { return PALETTE[i % PALETTE.length]; });
+
+          renderDonut(tLabels, tVals, tColors, 'إجمالي الصرف', fmt(d.summary.totalExpenses), null);
+
+          var tHtml = d.byExpenseType.map(function (t, i) {
+            var col = PALETTE[i % PALETTE.length];
+            return '<tr>' +
+              '<td><div class="name-cell"><span class="dot" style="background:' + col + '"></span>' + esc(t.label) + '</div>' +
+              '<div class="bar-bg"><div class="bar-fill" style="width:' + Math.min(100, t.pct) + '%;background:' + col + '"></div></div></td>' +
+              '<td style="text-align:center">' + t.count + '</td>' +
+              '<td class="num-cell">' + fmt(t.total) + '<div class="pct-badge">' + t.pct.toFixed(1) + '%</div></td>' +
+              '</tr>';
+          }).join('');
+
+          document.getElementById('tableWrap').innerHTML =
+            '<table class="analysis-table"><thead><tr><th>نوع الصرف</th><th style="text-align:center">العدد</th><th style="text-align:left">المبلغ / النسبة</th></tr></thead><tbody>' +
+            tHtml + '</tbody></table>';
+          return;
+        }
+
+        if (state.tab === 'accounts') {
+          backBtn.classList.add('hidden');
+          itemsPanel.classList.add('hidden');
+          chartPanel.classList.remove('hidden');
+          document.getElementById('chartTitle').textContent = 'توزيع أرصدة الحسابات الحالية';
+          document.getElementById('tableTitle').textContent = 'أرصدة السيولة والمدخرات';
+          hint.textContent = 'إجمالي التحويلات الداخلية هذا الشهر: ' + fmt(d.summary.totalTransfers) + ' (' + d.summary.trCount + ' عمليات)';
+
+          var positiveAccs = d.accounts.filter(function (a) { return a.current_balance > 0; });
+          var aLabels = positiveAccs.map(function (a) { return a.name; });
+          var aVals = positiveAccs.map(function (a) { return a.current_balance; });
+          var aColors = positiveAccs.map(function (_, i) { return PALETTE[i % PALETTE.length]; });
+
+          renderDonut(aLabels, aVals, aColors, 'إجمالي الأرصدة', fmt(d.summary.grandTotal), null);
+
+          var aHtml = d.accounts.map(function (a, i) {
+            var col = PALETTE[i % PALETTE.length];
+            var tag = a.include_in_monthly_spend ? 'تشغيلي' : 'مدخرات';
+            var pct = d.summary.grandTotal > 0 && a.current_balance > 0
+              ? ((a.current_balance / d.summary.grandTotal) * 100)
+              : 0;
+            return '<tr>' +
+              '<td><div class="name-cell"><span class="dot" style="background:' + col + '"></span>' + esc(a.name) + '</div>' +
+              '<div class="pct-badge">' + tag + '</div></td>' +
+              '<td class="num-cell">' + fmt(a.current_balance) + '<div class="pct-badge">' + pct.toFixed(1) + '%</div></td>' +
+              '</tr>';
+          }).join('');
+
+          document.getElementById('tableWrap').innerHTML =
+            '<table class="analysis-table"><thead><tr><th>الحساب</th><th style="text-align:left">الرصيد الحالي</th></tr></thead><tbody>' +
+            aHtml + '</tbody></table>';
+        }
+      }
+
+      document.getElementById('monthSelect').addEventListener('change', function (e) {
+        fetchAnalytics(e.target.value);
+      });
+
+      document.getElementById('drillBackBtn').addEventListener('click', function () {
+        state.selectedCategory = null;
+        renderActiveView();
+      });
+
+      document.querySelectorAll('.tab-btn').forEach(function (btn) {
+        btn.addEventListener('click', function () {
+          document.querySelectorAll('.tab-btn').forEach(function (b) { b.classList.remove('active'); });
+          btn.classList.add('active');
+          state.tab = btn.getAttribute('data-tab');
+          state.selectedCategory = null;
+          renderActiveView();
+        });
+      });
+
+      fetchAnalytics(initialMonth);
+    })();
+  </script>
+</body>
+</html>
+`;
+
+/* =========================================================
+   توقيع وتحقق صلاحيات Telegram Mini App (HMAC-SHA256)
+   ========================================================= */
+
+function createDashboardToken(chatId, ttlDays = 7) {
+  const exp = Math.floor(Date.now() / 1000) + ttlDays * 86400;
+  const payload = `${chatId}.${exp}`;
+  const sig = crypto
+    .createHmac('sha256', DASHBOARD_TOKEN_SECRET)
+    .update(payload)
+    .digest('hex')
+    .slice(0, 32);
+  return `${payload}.${sig}`;
+}
+
+function verifyDashboardToken(token) {
+  if (!token || typeof token !== 'string') return null;
+  const parts = token.split('.');
+  if (parts.length !== 3) return null;
+  const [chatId, expStr, sig] = parts;
+  const exp = parseInt(expStr, 10);
+  if (!chatId || !exp || exp < Math.floor(Date.now() / 1000)) return null;
+
+  const expected = crypto
+    .createHmac('sha256', DASHBOARD_TOKEN_SECRET)
+    .update(`${chatId}.${expStr}`)
+    .digest('hex')
+    .slice(0, 32);
+
+  const a = Buffer.from(sig);
+  const b = Buffer.from(expected);
+  if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return null;
+  return chatId;
+}
+
+function verifyTelegramInitData(initData) {
+  if (!initData || typeof initData !== 'string') return null;
+  const params = new URLSearchParams(initData);
+  const hash = params.get('hash');
+  if (!hash) return null;
+
+  const authDate = parseInt(params.get('auth_date') || '0', 10);
+  const nowSec = Math.floor(Date.now() / 1000);
+  if (!authDate || Math.abs(nowSec - authDate) > 86400) return null;
+
+  const pairs = [];
+  for (const [k, v] of params.entries()) {
+    if (k !== 'hash') pairs.push(`${k}=${v}`);
+  }
+  pairs.sort();
+  const dataCheckString = pairs.join('\n');
+
+  const secretKey = crypto.createHmac('sha256', 'WebAppData').update(BOT_TOKEN).digest();
+  const computedHash = crypto.createHmac('sha256', secretKey).update(dataCheckString).digest('hex');
+
+  const a = Buffer.from(hash, 'utf8');
+  const b = Buffer.from(computedHash, 'utf8');
+  if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return null;
+
+  try {
+    const userObj = JSON.parse(params.get('user') || '{}');
+    return userObj?.id ? String(userObj.id) : null;
+  } catch {
+    return null;
+  }
+}
+
+function buildDashboardUrl(chatId, monthKey = null) {
+  if (!WEBHOOK_BASE_URL.startsWith('https://')) return null;
+  const qs = new URLSearchParams();
+  if (monthKey) qs.set('month', monthKey);
+  if (chatId) qs.set('t', createDashboardToken(chatId));
+  const queryStr = qs.toString();
+  return `${WEBHOOK_BASE_URL}/dashboard${queryStr ? `?${queryStr}` : ''}`;
+}
 
 /* =========================================================
    ترقية قاعدة البيانات تلقائياً وبأمان (Self-Healing Migration v3.1)
@@ -105,13 +981,11 @@ async function ensureMigrated() {
 
 async function runMigrations() {
   try {
-    // 1) إضافة الأعمدة الجديدة بشكل مستقل حتى لا تُلغى أبداً إذا تعثر إدراج بيانات لاحقاً
     await pool.query('ALTER TABLE categories ADD COLUMN IF NOT EXISTS quick_items TEXT[] DEFAULT ARRAY[]::TEXT[]');
     await pool.query('ALTER TABLE categories ADD COLUMN IF NOT EXISTS require_note BOOLEAN DEFAULT FALSE');
     await pool.query('ALTER TABLE categories ADD COLUMN IF NOT EXISTS is_active BOOLEAN DEFAULT TRUE');
     await pool.query('UPDATE categories SET is_active = TRUE WHERE is_active IS NULL');
 
-    // 2) تعطيل السورتات المجمّعة القديمة للفواتير في واجهة الاختيار فقط (دون حذفها حفاظاً على السجلات القديمة)
     await pool.query(
       `UPDATE categories
        SET is_active = FALSE
@@ -119,7 +993,6 @@ async function runMigrations() {
          AND sort_name IN ('مرافق أساسية (كهرباء/غاز/مياه)', 'اتصالات وإنترنت منزلي')`
     );
 
-    // 3) فحص بنية جدول categories ديناميكياً لتمرير أي أعمدة إضافية إجبارية (NOT NULL) تلقائياً
     const colInfoRes = await pool.query(
       `SELECT column_name, data_type, udt_name, is_nullable, column_default, is_identity
        FROM information_schema.columns
@@ -144,7 +1017,6 @@ async function runMigrations() {
         c.is_identity !== 'YES'
     );
 
-    // اكتشاف اسم العمود الفعلي لـ expense_type في حال اختلف
     const allColNames = new Set(colInfoRes.rows.map((c) => c.column_name));
     const hasDefaultExpType = allColNames.has('default_expense_type');
 
@@ -208,7 +1080,7 @@ async function runMigrations() {
           );
         }
       } catch (rowErr) {
-        console.error(`Migration v3.1 row warning (${sortName}):`, rowErr.message);
+        console.error(`Migration row warning (${sortName}):`, rowErr.message);
       }
     }
 
@@ -244,12 +1116,198 @@ async function runMigrations() {
     }
 
     migrationDone = true;
-    console.log('Database migration v3.1 verified successfully.');
+    console.log('Database migration v3.2 verified successfully.');
     return true;
   } catch (err) {
-    console.error('Migration v3.1 failed:', err.message);
+    console.error('Migration v3.2 failed:', err.message);
     return false;
   }
+}
+
+/* =========================================================
+   بيانات الـ Mini App التحليلية (/api/analytics)
+   ========================================================= */
+
+async function buildMonthlyAnalytics(requestedMonthKey = null) {
+  await ensureMigrated();
+  const nowParts = getCairoNowParts();
+  const monthKey = requestedMonthKey && /^\d{4}-\d{2}$/.test(requestedMonthKey)
+    ? requestedMonthKey
+    : nowParts.monthKey;
+  const isCurrentMonth = monthKey === nowParts.monthKey;
+
+  const [monthsRes, incRes, expRes, trRes, leakRes, accRes, catSortRes, typeRes, itemsRes] = await Promise.all([
+    pool.query(`
+      SELECT DISTINCT month_key FROM (
+        SELECT month_key FROM expenses
+        UNION
+        SELECT month_key FROM income_entries
+        UNION
+        SELECT month_key FROM transfers
+      ) m
+      WHERE month_key IS NOT NULL
+      ORDER BY month_key DESC
+    `),
+    pool.query(
+      `SELECT COALESCE(SUM(i.amount), 0) AS total_income, COUNT(*) AS inc_count
+       FROM income_entries i
+       JOIN accounts a ON a.id = i.account_id
+       WHERE i.month_key = $1 AND a.include_in_monthly_spend = TRUE`,
+      [monthKey]
+    ),
+    pool.query(
+      `SELECT COALESCE(SUM(e.amount), 0) AS total_expenses, COUNT(*) AS exp_count
+       FROM expenses e
+       WHERE e.month_key = $1`,
+      [monthKey]
+    ),
+    pool.query(
+      `SELECT COALESCE(SUM(t.amount), 0) AS total_transfers, COUNT(*) AS tr_count
+       FROM transfers t
+       WHERE t.month_key = $1`,
+      [monthKey]
+    ),
+    pool.query(
+      `SELECT COALESCE(SUM(amount), 0) AS leak_total, COUNT(*) AS leak_count
+       FROM expenses
+       WHERE month_key = $1 AND is_leak_candidate = TRUE`,
+      [monthKey]
+    ),
+    pool.query('SELECT code, name, current_balance, include_in_monthly_spend FROM accounts ORDER BY id'),
+    pool.query(
+      `SELECT c.category_name, c.sort_name, SUM(e.amount) AS total, COUNT(*) AS cnt
+       FROM expenses e
+       JOIN categories c ON c.id = e.category_id
+       WHERE e.month_key = $1
+       GROUP BY c.category_name, c.sort_name
+       ORDER BY total DESC`,
+      [monthKey]
+    ),
+    pool.query(
+      `SELECT e.expense_type, SUM(e.amount) AS total, COUNT(*) AS cnt
+       FROM expenses e
+       WHERE e.month_key = $1
+       GROUP BY e.expense_type
+       ORDER BY total DESC`,
+      [monthKey]
+    ),
+    pool.query(
+      `SELECT e.id, e.amount, e.item_name, e.spent_at, c.category_name, c.sort_name, a.name AS account_name
+       FROM expenses e
+       JOIN categories c ON c.id = e.category_id
+       JOIN accounts a ON a.id = e.account_id
+       WHERE e.month_key = $1
+       ORDER BY e.spent_at DESC, e.id DESC
+       LIMIT 200`,
+      [monthKey]
+    ),
+  ]);
+
+  const monthSet = new Set(monthsRes.rows.map((r) => r.month_key));
+  monthSet.add(nowParts.monthKey);
+  monthSet.add(monthKey);
+  const availableMonths = Array.from(monthSet).sort((a, b) => (a < b ? 1 : -1));
+
+  const totalIncome = Number(incRes.rows[0].total_income);
+  const incCount = Number(incRes.rows[0].inc_count);
+  const totalExpenses = Number(expRes.rows[0].total_expenses);
+  const expCount = Number(expRes.rows[0].exp_count);
+  const totalTransfers = Number(trRes.rows[0].total_transfers);
+  const trCount = Number(trRes.rows[0].tr_count);
+  const leakTotal = Number(leakRes.rows[0].leak_total);
+  const leakCount = Number(leakRes.rows[0].leak_count);
+
+  const netSurplus = totalIncome - totalExpenses;
+  const savingsRate = totalIncome > 0 ? ((netSurplus / totalIncome) * 100).toFixed(1) : '0.0';
+  const dailyAvg = isCurrentMonth && nowParts.dayNum > 0 ? totalExpenses / nowParts.dayNum : null;
+
+  let operationalTotal = 0;
+  let savingsTotal = 0;
+  const accounts = accRes.rows.map((a) => {
+    const bal = Number(a.current_balance);
+    if (a.include_in_monthly_spend) operationalTotal += bal;
+    else savingsTotal += bal;
+    return {
+      code: a.code,
+      name: a.name,
+      current_balance: bal,
+      include_in_monthly_spend: Boolean(a.include_in_monthly_spend),
+    };
+  });
+
+  const catMap = new Map();
+  for (const row of catSortRes.rows) {
+    const cName = row.category_name;
+    const sTotal = Number(row.total);
+    const sCount = Number(row.cnt);
+    if (!catMap.has(cName)) {
+      catMap.set(cName, { category_name: cName, total: 0, count: 0, pct: 0, sorts: [], items: [] });
+    }
+    const entry = catMap.get(cName);
+    entry.total += sTotal;
+    entry.count += sCount;
+    entry.sorts.push({ sort_name: row.sort_name, total: sTotal, count: sCount, pct: 0 });
+  }
+
+  for (const it of itemsRes.rows) {
+    const entry = catMap.get(it.category_name);
+    if (entry && entry.items.length < 30) {
+      entry.items.push({
+        id: it.id,
+        item_name: it.item_name,
+        sort_name: it.sort_name,
+        amount: Number(it.amount),
+        date: getDateKey(new Date(it.spent_at)),
+        account_name: it.account_name,
+      });
+    }
+  }
+
+  const categories = Array.from(catMap.values())
+    .sort((a, b) => b.total - a.total)
+    .map((c) => {
+      c.pct = totalExpenses > 0 ? (c.total / totalExpenses) * 100 : 0;
+      c.sorts.sort((a, b) => b.total - a.total);
+      c.sorts.forEach((s) => {
+        s.pct = c.total > 0 ? (s.total / c.total) * 100 : 0;
+      });
+      return c;
+    });
+
+  const byExpenseType = typeRes.rows.map((t) => {
+    const val = Number(t.total);
+    return {
+      type: t.expense_type,
+      label: formatExpenseType(t.expense_type),
+      total: val,
+      count: Number(t.cnt),
+      pct: totalExpenses > 0 ? (val / totalExpenses) * 100 : 0,
+    };
+  });
+
+  return {
+    monthKey,
+    availableMonths,
+    summary: {
+      totalIncome,
+      incCount,
+      totalExpenses,
+      expCount,
+      totalTransfers,
+      trCount,
+      netSurplus,
+      savingsRate,
+      dailyAvg,
+      leakTotal,
+      leakCount,
+      operationalTotal,
+      savingsTotal,
+      grandTotal: operationalTotal + savingsTotal,
+    },
+    categories,
+    byExpenseType,
+    accounts,
+  };
 }
 
 /* =========================================================
@@ -375,7 +1433,6 @@ async function tgCall(method, payload = {}) {
   return data.result;
 }
 
-// تعديل رسالة قائمة مع fallback آمن لإرسال رسالة جديدة إذا تعذر تعديل الرسالة القديمة
 async function editOrSend(chatId, messageId, text, replyMarkup = undefined) {
   const extra = replyMarkup ? { reply_markup: replyMarkup } : {};
   if (messageId) {
@@ -401,7 +1458,7 @@ async function sendMessage(chatId, text, extra = {}) {
   return tgCall('sendMessage', {
     chat_id: chatId,
     text,
-    reply_markup: MAIN_KEYBOARD,
+    reply_markup: getMainKeyboard(),
     ...extra,
   });
 }
@@ -411,9 +1468,10 @@ async function setupBotCommands() {
     commands: [
       { command: 'new', description: 'تسجيل مصروف جديد بالأزرار التفصيلية' },
       { command: 'edit', description: 'تعديل أو إعادة تصنيف مصروف مسجل' },
+      { command: 'dashboard', description: 'فتح لوحة التحليل التفاعلية (دائرة + جدول)' },
+      { command: 'summary', description: 'ملخص الشهر مع التفصيل (أو /summary 2026-12)' },
       { command: 'income', description: 'تسجيل دخل جديد بالأزرار' },
       { command: 'transfer', description: 'تحويل بين الحسابات بالأزرار' },
-      { command: 'summary', description: 'ملخص الشهر مع التفصيل (أو /summary 2026-12)' },
       { command: 'today', description: 'عرض مصروفات اليوم الحالي' },
       { command: 'balances', description: 'عرض أرصدة الحسابات والسيولة والمدخرات' },
       { command: 'history', description: 'عرض آخر 10 عمليات مسجلة' },
@@ -1345,23 +2403,50 @@ async function saveTransferTransaction({ chatId, fromCode, toCode, amount, reaso
 }
 
 /* =========================================================
-   التقارير والأرصدة وتفصيل الفئات
+   التقارير والأرصدة ولوحة التحكم التفاعلية (Mini App)
    ========================================================= */
+
+async function sendDashboardLauncher(chatId, requestedMonthKey = null) {
+  const monthKey = requestedMonthKey || getMonthKey();
+  const url = buildDashboardUrl(chatId, monthKey);
+  if (!url) {
+    await sendMessage(
+      chatId,
+      'لوحة التحليل التفاعلية (Mini App) تعمل عند التشغيل عبر رابط HTTPS على Render.'
+    );
+    return;
+  }
+
+  await tgCall('sendMessage', {
+    chat_id: chatId,
+    text: [
+      `📈 لوحة التحليل التفاعلية — شهر ${monthKey}`,
+      '• دائرة مقسّمة تفاعلية (تضغط على أي فئة لتظهر تفاصيلها: كهرباء، غاز، مياه...).',
+      '• جدول تحليل تفصيلي بالنسب المئوية وعدد العمليات.',
+      '• تبديل سلس بين الشهور، ومقارنة الأساسيات بالكماليات، وتوزيع الأرصدة.',
+    ].join('\n'),
+    reply_markup: {
+      inline_keyboard: [
+        [{ text: '📊 فتح لوحة التحليل الآن', web_app: { url } }],
+      ],
+    },
+  });
+}
 
 async function sendHelp(chatId) {
   const now = getCairoNowParts();
   await sendMessage(
     chatId,
     [
-      '🏠 نظام إدارة مصاريف المنزل (النسخة التفصيلية v3.1)',
+      '🏠 نظام إدارة مصاريف المنزل (النسخة التفصيلية v3.2 + Mini App)',
       `التاريخ: ${now.dateKey} | الشهر المحاسبي: ${now.monthKey} (توقيت القاهرة)`,
       '',
       'الأزرار الرئيسية:',
-      '• ➕ تسجيل مصروف: تختار الحساب ← الفئة ← البند التفصيلي (كهرباء/غاز/مياه/فراخ...) ← الصنف ← المبلغ.',
-      '• ✏️ تعديل مصروف: تعديل التصنيف أو الاسم أو المبلغ أو الحساب لأي مصروف مسجل مسبقاً.',
+      '• ➕ تسجيل مصروف: الحساب ← الفئة ← البند التفصيلي ← الصنف ← المبلغ.',
+      '• ✏️ تعديل مصروف: تعديل التصنيف أو الاسم أو المبلغ أو الحساب لأي عملية مسجلة.',
+      '• 📈 لوحة التحليل: فتح الدائرة التفاعلية وجدول التحليل داخل تليجرام مباشرة.',
+      '• 📊 ملخص الشهر: تقرير نصي سريع + تفصيل الفئات + زر اللوحة التفاعلية.',
       '• 💰 تسجيل دخل / 🔄 تحويل بين الحسابات: معالج أزرار كامل مع زر إلغاء.',
-      '• 📊 ملخص الشهر: عرض الدخل والمصروف والفائض + زر «🔍 تفصيل الفئات» لكشف كل بند على حدة.',
-      '• 📜 آخر العمليات: مراجعة آخر 10 حركات مالية.',
     ].join('\n')
   );
 }
@@ -1518,15 +2603,20 @@ async function sendSummary(chatId, requestedMonthKey = null) {
   lines.push(`• إجمالي السيولة التشغيلية: ${formatMoney(operationalTotal)}`);
   lines.push(`• الإجمالي الكلي (شامل المدخرات): ${formatMoney(operationalTotal + savingsTotal)}`);
 
+  const inlineRows = [];
   if (expCount > 0) {
+    inlineRows.push([{ text: `🔍 تفصيل فئات شهر ${monthKey}`, callback_data: `sum_cats:${monthKey}` }]);
+  }
+  const dashUrl = buildDashboardUrl(chatId, monthKey);
+  if (dashUrl) {
+    inlineRows.push([{ text: '📈 فتح لوحة التحليل (دائرة + جدول)', web_app: { url: dashUrl } }]);
+  }
+
+  if (inlineRows.length > 0) {
     await tgCall('sendMessage', {
       chat_id: chatId,
       text: lines.join('\n'),
-      reply_markup: {
-        inline_keyboard: [
-          [{ text: `🔍 تفصيل فئات شهر ${monthKey}`, callback_data: `sum_cats:${monthKey}` }],
-        ],
-      },
+      reply_markup: { inline_keyboard: inlineRows },
     });
   } else {
     await sendMessage(chatId, lines.join('\n'));
@@ -1739,7 +2829,6 @@ async function handleCallbackQuery(cq) {
       return;
     }
 
-    // --- Expense Wizard (3-Level) ---
     if (data.startsWith('wiz_acc:')) {
       const accCode = data.split(':')[1];
       await showCategorySelection(chatId, messageId, accCode);
@@ -1778,7 +2867,6 @@ async function handleCallbackQuery(cq) {
       return;
     }
 
-    // --- Edit Existing Expense Wizard ---
     if (data.startsWith('ed_list:')) {
       clearSession(chatId);
       const page = parseInt(data.split(':')[1], 10) || 0;
@@ -1904,7 +2992,6 @@ async function handleCallbackQuery(cq) {
       return;
     }
 
-    // --- Summary Category Breakdown ---
     if (data.startsWith('sum_cats:')) {
       const monthKey = data.split(':')[1];
       await showSummaryCategoriesMenu(chatId, messageId, monthKey);
@@ -1919,7 +3006,6 @@ async function handleCallbackQuery(cq) {
       return;
     }
 
-    // --- Income Wizard ---
     if (data.startsWith('inc_acc:')) {
       const accCode = data.split(':')[1];
       await showIncomeSourceSelection(chatId, messageId, accCode);
@@ -1948,7 +3034,6 @@ async function handleCallbackQuery(cq) {
       return;
     }
 
-    // --- Transfer Wizard ---
     if (data.startsWith('tr_from:')) {
       const fromCode = data.split(':')[1];
       await showTransferToSelection(chatId, messageId, fromCode);
@@ -1979,7 +3064,6 @@ async function handleCallbackQuery(cq) {
       return;
     }
 
-    // --- Undo Operations ---
     if (data.startsWith('undo_exp:')) {
       const expId = parseEntityId(data.split(':')[1]);
       if (!expId) return;
@@ -2138,6 +3222,14 @@ async function handleMessage(msg) {
     return;
   }
 
+  if (text === '📈 لوحة التحليل' || text.startsWith('/dashboard')) {
+    clearSession(chatId);
+    const parts = normalizeNumerals(text).split(/\s+/);
+    const customMonth = parts[1] && /^\d{4}-\d{2}$/.test(parts[1]) ? parts[1] : null;
+    await sendDashboardLauncher(chatId, customMonth);
+    return;
+  }
+
   if (text === '/income' || text === '💰 تسجيل دخل') {
     await startInteractiveIncome(chatId);
     return;
@@ -2235,7 +3327,7 @@ async function handleMessage(msg) {
         categoryId: session.categoryId,
         amount,
         itemName: finalItem,
-        rawMessage: `[Wizard v3.1] ${amount} ${finalItem} (${session.accCode})`,
+        rawMessage: `[Wizard v3.2] ${amount} ${finalItem} (${session.accCode})`,
       });
       return;
     }
@@ -2336,18 +3428,22 @@ async function processUpdate(update) {
 }
 
 /* =========================================================
-   خادم HTTP + Webhook (Render Free Web Service)
+   خادم HTTP + Webhook + Mini App Routes (Render Free Web Service)
    ========================================================= */
 
 function startHttpServer() {
-  const server = http.createServer((req, res) => {
-    if (req.method === 'GET' && (req.url === '/' || req.url === '/health')) {
+  const server = http.createServer(async (req, res) => {
+    const urlObj = new URL(req.url || '/', 'http://localhost');
+    const pathname = urlObj.pathname;
+
+    if (req.method === 'GET' && (pathname === '/' || pathname === '/health')) {
       res.writeHead(200, { 'Content-Type': 'application/json' });
       res.end(
         JSON.stringify({
           status: 'ok',
-          version: 'v3.1',
+          version: 'v3.2',
           migrated: migrationDone,
+          miniApp: WEBHOOK_BASE_URL ? `${WEBHOOK_BASE_URL}/dashboard` : 'local',
           mode: WEBHOOK_BASE_URL ? 'webhook' : 'polling',
           timeCairo: getCairoNowParts().formattedNow,
         })
@@ -2355,7 +3451,49 @@ function startHttpServer() {
       return;
     }
 
-    if (req.method === 'POST' && req.url === '/webhook') {
+    // صفحة لوحة التحليل التفاعلية (Telegram Mini App)
+    if (req.method === 'GET' && pathname === '/dashboard') {
+      res.writeHead(200, {
+        'Content-Type': 'text/html; charset=utf-8',
+        'Cache-Control': 'no-store',
+      });
+      res.end(DASHBOARD_HTML);
+      return;
+    }
+
+    // واجهة بيانات التحليل المحمية بتوقيع Telegram أو توكن الجلسة الموقّع
+    if (req.method === 'GET' && pathname === '/api/analytics') {
+      const initDataHeader = req.headers['x-telegram-init-data'];
+      const tokenParam = urlObj.searchParams.get('t');
+
+      let verifiedChatId = verifyTelegramInitData(initDataHeader);
+      if (!verifiedChatId) {
+        verifiedChatId = verifyDashboardToken(tokenParam);
+      }
+
+      if (!verifiedChatId || !isAuthorized(verifiedChatId)) {
+        res.writeHead(401, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ error: 'غير مصرح بالوصول؛ افتح اللوحة من داخل بوت تليجرام.' }));
+        return;
+      }
+
+      try {
+        const requestedMonth = urlObj.searchParams.get('month');
+        const payload = await buildMonthlyAnalytics(requestedMonth);
+        res.writeHead(200, {
+          'Content-Type': 'application/json; charset=utf-8',
+          'Cache-Control': 'no-store',
+        });
+        res.end(JSON.stringify(payload));
+      } catch (err) {
+        console.error('Analytics API error:', err);
+        res.writeHead(500, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ error: 'خطأ في قراءة بيانات التحليل من قاعدة البيانات.' }));
+      }
+      return;
+    }
+
+    if (req.method === 'POST' && pathname === '/webhook') {
       const secretHeader = req.headers['x-telegram-bot-api-secret-token'];
       if (secretHeader !== WEBHOOK_SECRET) {
         res.writeHead(401);
@@ -2407,7 +3545,7 @@ async function pollLoop() {
   }
 
   let offset = 0;
-  console.log('House expenses bot v3.1 running in LOCAL POLLING mode...');
+  console.log('House expenses bot v3.2 running in LOCAL POLLING mode...');
   while (true) {
     try {
       const updates = await tgCall('getUpdates', { offset, timeout: 30 });
@@ -2429,7 +3567,7 @@ async function registerWebhookWithRetry(webhookEndpoint, retries = 5) {
         url: webhookEndpoint,
         secret_token: WEBHOOK_SECRET,
       });
-      console.log(`House expenses bot v3.1 running in WEBHOOK mode: ${webhookEndpoint}`);
+      console.log(`House expenses bot v3.2 running in WEBHOOK mode: ${webhookEndpoint}`);
       return;
     } catch (err) {
       console.error(`setWebhook attempt ${attempt}/${retries} failed:`, err.message);
