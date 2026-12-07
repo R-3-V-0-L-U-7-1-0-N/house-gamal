@@ -82,10 +82,11 @@ const INCOME_PRESETS = [
   'مساهمة أسرية',
 ];
 
-function getMainKeyboard() {
+function getMainKeyboard(chatId = null) {
   const hasHttps = WEBHOOK_BASE_URL.startsWith('https://');
-  const dashboardBtn = hasHttps
-    ? { text: '📈 لوحة التحليل', web_app: { url: `${WEBHOOK_BASE_URL}/dashboard` } }
+  const dashUrl = hasHttps ? buildDashboardUrl(chatId, null, 365) : null;
+  const dashboardBtn = dashUrl
+    ? { text: '📈 لوحة التحليل', web_app: { url: dashUrl } }
     : { text: '📈 لوحة التحليل' };
 
   return {
@@ -419,7 +420,7 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
         <h1>📊 تحليل مصاريف المنزل</h1>
         <p id="subDate">جاري التحميل...</p>
       </div>
-      <select id="monthSelect" class="month-select"></select>
+      <select id="monthSelect" class="month-select hidden"></select>
     </div>
 
     <div id="loadingBox" class="panel status-box">جاري تحميل بيانات الشهر من قاعدة البيانات...</div>
@@ -566,12 +567,13 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
             document.getElementById('mainContent').classList.remove('hidden');
           })
           .catch(function (err) {
-            showError('تعذر تحميل البيانات: ' + err.message + ' — افتح اللوحة من داخل بوت تليجرام.');
+            showError('تعذر تحميل البيانات: ' + err.message);
           });
       }
 
       function renderMonthSelect(months, activeMonth) {
         var sel = document.getElementById('monthSelect');
+        sel.classList.remove('hidden');
         sel.innerHTML = '';
         (months || [activeMonth]).forEach(function (m) {
           var opt = document.createElement('option');
@@ -956,11 +958,11 @@ function verifyTelegramInitData(initData) {
   }
 }
 
-function buildDashboardUrl(chatId, monthKey = null) {
+function buildDashboardUrl(chatId, monthKey = null, ttlDays = 365) {
   if (!WEBHOOK_BASE_URL.startsWith('https://')) return null;
   const qs = new URLSearchParams();
   if (monthKey) qs.set('month', monthKey);
-  if (chatId) qs.set('t', createDashboardToken(chatId));
+  if (chatId) qs.set('t', createDashboardToken(chatId, ttlDays));
   const queryStr = qs.toString();
   return `${WEBHOOK_BASE_URL}/dashboard${queryStr ? `?${queryStr}` : ''}`;
 }
@@ -1116,10 +1118,10 @@ async function runMigrations() {
     }
 
     migrationDone = true;
-    console.log('Database migration v3.2 verified successfully.');
+    console.log('Database migration v3.2.1 verified successfully.');
     return true;
   } catch (err) {
-    console.error('Migration v3.2 failed:', err.message);
+    console.error('Migration v3.2.1 failed:', err.message);
     return false;
   }
 }
@@ -1458,7 +1460,7 @@ async function sendMessage(chatId, text, extra = {}) {
   return tgCall('sendMessage', {
     chat_id: chatId,
     text,
-    reply_markup: getMainKeyboard(),
+    reply_markup: getMainKeyboard(chatId),
     ...extra,
   });
 }
@@ -2438,7 +2440,7 @@ async function sendHelp(chatId) {
   await sendMessage(
     chatId,
     [
-      '🏠 نظام إدارة مصاريف المنزل (النسخة التفصيلية v3.2 + Mini App)',
+      '🏠 نظام إدارة مصاريف المنزل (النسخة التفصيلية v3.2.1 + Mini App)',
       `التاريخ: ${now.dateKey} | الشهر المحاسبي: ${now.monthKey} (توقيت القاهرة)`,
       '',
       'الأزرار الرئيسية:',
@@ -3327,7 +3329,7 @@ async function handleMessage(msg) {
         categoryId: session.categoryId,
         amount,
         itemName: finalItem,
-        rawMessage: `[Wizard v3.2] ${amount} ${finalItem} (${session.accCode})`,
+        rawMessage: `[Wizard v3.2.1] ${amount} ${finalItem} (${session.accCode})`,
       });
       return;
     }
@@ -3441,7 +3443,7 @@ function startHttpServer() {
       res.end(
         JSON.stringify({
           status: 'ok',
-          version: 'v3.2',
+          version: 'v3.2.1',
           migrated: migrationDone,
           miniApp: WEBHOOK_BASE_URL ? `${WEBHOOK_BASE_URL}/dashboard` : 'local',
           mode: WEBHOOK_BASE_URL ? 'webhook' : 'polling',
@@ -3466,12 +3468,13 @@ function startHttpServer() {
       const initDataHeader = req.headers['x-telegram-init-data'];
       const tokenParam = urlObj.searchParams.get('t');
 
-      let verifiedChatId = verifyTelegramInitData(initDataHeader);
-      if (!verifiedChatId) {
-        verifiedChatId = verifyDashboardToken(tokenParam);
-      }
+      const initUserId = verifyTelegramInitData(initDataHeader);
+      const tokenChatId = verifyDashboardToken(tokenParam);
+      const isAllowed =
+        (initUserId && isAuthorized(initUserId)) ||
+        (tokenChatId && isAuthorized(tokenChatId));
 
-      if (!verifiedChatId || !isAuthorized(verifiedChatId)) {
+      if (!isAllowed) {
         res.writeHead(401, { 'Content-Type': 'application/json; charset=utf-8' });
         res.end(JSON.stringify({ error: 'غير مصرح بالوصول؛ افتح اللوحة من داخل بوت تليجرام.' }));
         return;
@@ -3545,7 +3548,7 @@ async function pollLoop() {
   }
 
   let offset = 0;
-  console.log('House expenses bot v3.2 running in LOCAL POLLING mode...');
+  console.log('House expenses bot v3.2.1 running in LOCAL POLLING mode...');
   while (true) {
     try {
       const updates = await tgCall('getUpdates', { offset, timeout: 30 });
@@ -3567,7 +3570,7 @@ async function registerWebhookWithRetry(webhookEndpoint, retries = 5) {
         url: webhookEndpoint,
         secret_token: WEBHOOK_SECRET,
       });
-      console.log(`House expenses bot v3.2 running in WEBHOOK mode: ${webhookEndpoint}`);
+      console.log(`House expenses bot v3.2.1 running in WEBHOOK mode: ${webhookEndpoint}`);
       return;
     } catch (err) {
       console.error(`setWebhook attempt ${attempt}/${retries} failed:`, err.message);
