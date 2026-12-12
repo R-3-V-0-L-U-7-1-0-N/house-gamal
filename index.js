@@ -82,18 +82,12 @@ const INCOME_PRESETS = [
   'مساهمة أسرية',
 ];
 
-function getMainKeyboard(chatId = null) {
-  const hasHttps = WEBHOOK_BASE_URL.startsWith('https://');
-  const dashUrl = hasHttps ? buildDashboardUrl(chatId, null, 365) : null;
-  const dashboardBtn = dashUrl
-    ? { text: '📈 لوحة التحليل', web_app: { url: dashUrl } }
-    : { text: '📈 لوحة التحليل' };
-
+function getMainKeyboard() {
   return {
     keyboard: [
       [{ text: '➕ تسجيل مصروف' }, { text: '💰 تسجيل دخل' }],
       [{ text: '🔄 تحويل بين الحسابات' }, { text: '✏️ تعديل مصروف' }],
-      [{ text: '📊 ملخص الشهر' }, dashboardBtn],
+      [{ text: '📊 ملخص الشهر' }, { text: '📈 لوحة التحليل' }],
       [{ text: '📅 مصروفات اليوم' }, { text: '💳 الأرصدة' }],
       [{ text: '📜 آخر العمليات' }, { text: '❓ المساعدة' }],
     ],
@@ -1118,10 +1112,10 @@ async function runMigrations() {
     }
 
     migrationDone = true;
-    console.log('Database migration v3.2.1 verified successfully.');
+    console.log('Database migration v3.3 verified successfully.');
     return true;
   } catch (err) {
-    console.error('Migration v3.2.1 failed:', err.message);
+    console.error('Migration v3.3 failed:', err.message);
     return false;
   }
 }
@@ -1414,6 +1408,234 @@ function getDateKey(date = new Date()) {
   return getCairoNowParts(date).dateKey;
 }
 
+function shiftCairoDateKey(daysOffset = 0) {
+  const now = getCairoNowParts();
+  const dt = new Date(
+    Date.UTC(parseInt(now.year, 10), parseInt(now.month, 10) - 1, parseInt(now.day, 10) + Number(daysOffset || 0), 12, 0, 0)
+  );
+  const y = dt.getUTCFullYear();
+  const m = String(dt.getUTCMonth() + 1).padStart(2, '0');
+  const d = String(dt.getUTCDate()).padStart(2, '0');
+  return `${y}-${m}-${d}`;
+}
+
+function buildCairoTimestampForDateKey(dateKey = null) {
+  const todayKey = getDateKey();
+  const finalDateKey = dateKey && /^\d{4}-\d{2}-\d{2}$/.test(dateKey) ? dateKey : todayKey;
+  const monthKey = finalDateKey.slice(0, 7);
+
+  if (finalDateKey === todayKey) {
+    return {
+      dateKey: finalDateKey,
+      monthKey,
+      timestampIso: new Date().toISOString(),
+      isToday: true,
+    };
+  }
+
+  const [y, m, d] = finalDateKey.split('-').map((n) => parseInt(n, 10));
+  // 10:00 UTC = 12:00 (شتاء) أو 13:00 (صيف) بتوقيت القاهرة، لضمان ثبات اليوم تماماً في جميع الفصول
+  const middayUtc = new Date(Date.UTC(y, m - 1, d, 10, 0, 0));
+  return {
+    dateKey: finalDateKey,
+    monthKey,
+    timestampIso: middayUtc.toISOString(),
+    isToday: false,
+  };
+}
+
+function formatDateBadge(dateKey = null) {
+  const today = shiftCairoDateKey(0);
+  const effective = dateKey || today;
+  if (effective === today) return `اليوم (${effective})`;
+  if (effective === shiftCairoDateKey(-1)) return `أمس (${effective})`;
+  if (effective === shiftCairoDateKey(-2)) return `أول أمس (${effective})`;
+  return effective;
+}
+
+function validateCalendarDateKey(year, month, day) {
+  if (!Number.isInteger(year) || !Number.isInteger(month) || !Number.isInteger(day)) {
+    return { dateKey: null, error: 'صيغة التاريخ غير صالحة.' };
+  }
+  if (year < 2020 || year > 2100 || month < 1 || month > 12 || day < 1 || day > 31) {
+    return { dateKey: null, error: 'تأكد من صحة اليوم والشهر والسنة.' };
+  }
+  const dt = new Date(Date.UTC(year, month - 1, day, 12, 0, 0));
+  if (dt.getUTCFullYear() !== year || dt.getUTCMonth() !== month - 1 || dt.getUTCDate() !== day) {
+    return { dateKey: null, error: 'هذا التاريخ غير موجود في التقويم.' };
+  }
+  const key = `${year}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
+  if (key > getDateKey()) {
+    return { dateKey: null, error: 'لا يمكن تسجيل عملية بتاريخ مستقبلي.' };
+  }
+  return { dateKey: key, error: null };
+}
+
+function extractDateFromText(rawText, allowTodayWord = false) {
+  const normalized = normalizeNumerals(rawText || '').trim();
+  if (!normalized) return { dateKey: null, error: null, cleanedText: '' };
+
+  const stripMatch = (str, matchObj) => {
+    const before = str.slice(0, matchObj.index);
+    const after = str.slice(matchObj.index + matchObj[0].length);
+    return `${before} ${after}`.replace(/\s+/g, ' ').trim();
+  };
+
+  // 1) YYYY-MM-DD أو YYYY/MM/DD
+  let m = normalized.match(/(?:^|\s)(\d{4})[\/\-](\d{1,2})[\/\-](\d{1,2})(?=\s|$)/);
+  if (m) {
+    const check = validateCalendarDateKey(parseInt(m[1], 10), parseInt(m[2], 10), parseInt(m[3], 10));
+    return { dateKey: check.dateKey, error: check.error, cleanedText: stripMatch(normalized, m) };
+  }
+
+  // 2) DD/MM/YYYY أو DD-MM-YYYY
+  m = normalized.match(/(?:^|\s)(\d{1,2})[\/\-](\d{1,2})[\/\-](\d{4})(?=\s|$)/);
+  if (m) {
+    const check = validateCalendarDateKey(parseInt(m[3], 10), parseInt(m[2], 10), parseInt(m[1], 10));
+    return { dateKey: check.dateKey, error: check.error, cleanedText: stripMatch(normalized, m) };
+  }
+
+  // 3) DD/MM أو DD-MM (استنتاج السنة تلقائياً، مع معالجة بداية السنة الميلادية عند إدخال ديسمبر)
+  m = normalized.match(/(?:^|\s)(\d{1,2})[\/\-](\d{1,2})(?=\s|$)/);
+  if (m) {
+    const day = parseInt(m[1], 10);
+    const month = parseInt(m[2], 10);
+    const now = getCairoNowParts();
+    let year = parseInt(now.year, 10);
+    let check = validateCalendarDateKey(year, month, day);
+    if (check.error === 'لا يمكن تسجيل عملية بتاريخ مستقبلي.') {
+      const prevCheck = validateCalendarDateKey(year - 1, month, day);
+      if (prevCheck.dateKey) {
+        const diffDays = Math.round(
+          (new Date(`${getDateKey()}T12:00:00Z`) - new Date(`${prevCheck.dateKey}T12:00:00Z`)) / 86400000
+        );
+        if (diffDays >= 0 && diffDays <= 180) {
+          check = prevCheck;
+        }
+      }
+    }
+    return { dateKey: check.dateKey, error: check.error, cleanedText: stripMatch(normalized, m) };
+  }
+
+  // 4) عبارات نسبية بالعربية: أول أمس / من يومين / من X أيام / أمس
+  m = normalized.match(/(?:^|\s)(?:أول|اول)\s*(?:أمس|امس|إمبارح|امبارح)(?=\s|$)/);
+  if (m) {
+    return { dateKey: shiftCairoDateKey(-2), error: null, cleanedText: stripMatch(normalized, m) };
+  }
+
+  m = normalized.match(/(?:^|\s)(?:من|قبل)\s*يومين(?=\s|$)/);
+  if (m) {
+    return { dateKey: shiftCairoDateKey(-2), error: null, cleanedText: stripMatch(normalized, m) };
+  }
+
+  m = normalized.match(/(?:^|\s)(?:من|قبل)\s*(\d{1,3})\s*(?:أيام|ايام|يوم)(?=\s|$)/);
+  if (m) {
+    const days = parseInt(m[1], 10);
+    if (days < 1 || days > 365) {
+      return { dateKey: null, error: 'عدد الأيام يجب أن يكون بين 1 و 365 يوماً.', cleanedText: normalized };
+    }
+    return { dateKey: shiftCairoDateKey(-days), error: null, cleanedText: stripMatch(normalized, m) };
+  }
+
+  m = normalized.match(/(?:^|\s)(?:البارحة|أمس|امس|إمبارح|امبارح)(?=\s|$)/);
+  if (m) {
+    return { dateKey: shiftCairoDateKey(-1), error: null, cleanedText: stripMatch(normalized, m) };
+  }
+
+  if (allowTodayWord) {
+    m = normalized.match(/(?:^|\s)(?:اليوم|النهارده|النهاردة)(?=\s|$)/);
+    if (m) {
+      return { dateKey: shiftCairoDateKey(0), error: null, cleanedText: stripMatch(normalized, m) };
+    }
+  }
+
+  return { dateKey: null, error: null, cleanedText: normalized };
+}
+
+function extractAmountDateAndNote(rawText) {
+  const { dateKey, error: dateError, cleanedText } = extractDateFromText(rawText, false);
+  const { amount, note } = extractAmountAndNote(cleanedText);
+  return { amount, note, dateKey, dateError };
+}
+
+function buildWizardDateKeyboard(selectedDateKey = null) {
+  const today = shiftCairoDateKey(0);
+  const yest = shiftCairoDateKey(-1);
+  const dayBefore = shiftCairoDateKey(-2);
+  const active = selectedDateKey || today;
+  const isCustom = active !== today && active !== yest && active !== dayBefore;
+
+  return {
+    inline_keyboard: [
+      [
+        { text: `${active === today ? '✅ ' : ''}اليوم`, callback_data: 'wiz_date:0' },
+        { text: `${active === yest ? '✅ ' : ''}أمس`, callback_data: 'wiz_date:-1' },
+        { text: `${active === dayBefore ? '✅ ' : ''}أول أمس`, callback_data: 'wiz_date:-2' },
+      ],
+      [
+        { text: `${isCustom ? '✅ ' : '📅 '}تاريخ آخر`, callback_data: 'wiz_date:custom' },
+        { text: '❌ إلغاء', callback_data: 'wiz_cancel' },
+      ],
+    ],
+  };
+}
+
+async function renderWizardAmountPrompt(chatId, messageId, session) {
+  const dateBadge = formatDateBadge(session.dateKey);
+  const replyMarkup = buildWizardDateKeyboard(session.dateKey);
+
+  if (session.step === 'WAIT_EXPENSE_AMOUNT') {
+    const lines = [
+      `الحساب: ${accountLabel(session.accCode)}`,
+      `البند: ${session.categoryName} -> ${session.sortName}`,
+      `📅 التاريخ: ${dateBadge}`,
+    ];
+    if (session.selectedItem) {
+      lines.push(`الصنف: ${session.selectedItem}`);
+      lines.push(
+        '',
+        'الخطوة الأخيرة — اكتب المبلغ بالأرقام الآن (ويمكنك إضافة ملاحظة أو تاريخ مثل: 250 أو 250 أمس أو 250 11/12):'
+      );
+    } else if (session.requireNote) {
+      lines.push('', '⚠️ هذا البند يتطلب وصفاً واضحاً حتى لا تبقى العملية مجهولة.');
+      lines.push('اكتب المبلغ وبجانبه وصف الصنف الآن (مثال: 350 تغيير خلاط المطبخ أو 350 أمس سباك):');
+    } else {
+      lines.push(
+        '',
+        'الخطوة الأخيرة — اكتب المبلغ بالأرقام الآن (ومعاه الصنف أو التاريخ اختيارياً، مثل: 150 أو 150 أمس طماطم):'
+      );
+    }
+    await editOrSend(chatId, messageId, lines.join('\n'), replyMarkup);
+    return;
+  }
+
+  if (session.step === 'WAIT_INCOME_AMOUNT') {
+    const lines = [
+      `الحساب: ${accountLabel(session.accCode)}`,
+      `📅 التاريخ: ${dateBadge}`,
+    ];
+    if (session.sourceName) {
+      lines.push(`المصدر: ${session.sourceName}`);
+      lines.push('', 'الخطوة 3 من 3 — اكتب مبلغ الدخل بالأرقام الآن (مثل: 5000 أو 5000 أمس):');
+    } else {
+      lines.push('', 'الخطوة 3 من 3 — اكتب مبلغ الدخل وبجانبه اسم المصدر الآن (مثل: 3500 عمولة تصميم):');
+    }
+    await editOrSend(chatId, messageId, lines.join('\n'), replyMarkup);
+    return;
+  }
+
+  if (session.step === 'WAIT_TRANSFER_AMOUNT') {
+    const lines = [
+      `من: ${accountLabel(session.fromCode)}`,
+      `إلى: ${accountLabel(session.toCode)}`,
+      `📅 التاريخ: ${dateBadge}`,
+      '',
+      'الخطوة 3 من 3 — اكتب مبلغ التحويل بالأرقام الآن (ومعاه السبب أو التاريخ اختيارياً، مثل: 2000 أمس مصروف البيت):',
+    ];
+    await editOrSend(chatId, messageId, lines.join('\n'), replyMarkup);
+  }
+}
+
 function isAuthorized(chatId) {
   if (ALLOWED_CHAT_IDS.size === 0) return true;
   return ALLOWED_CHAT_IDS.has(String(chatId));
@@ -1469,7 +1691,7 @@ async function setupBotCommands() {
   await tgCall('setMyCommands', {
     commands: [
       { command: 'new', description: 'تسجيل مصروف جديد بالأزرار التفصيلية' },
-      { command: 'edit', description: 'تعديل أو إعادة تصنيف مصروف مسجل' },
+      { command: 'edit', description: 'تعديل أو إعادة تصنيف أو تغيير تاريخ مصروف' },
       { command: 'dashboard', description: 'فتح لوحة التحليل التفاعلية (دائرة + جدول)' },
       { command: 'summary', description: 'ملخص الشهر مع التفصيل (أو /summary 2026-12)' },
       { command: 'income', description: 'تسجيل دخل جديد بالأزرار' },
@@ -1481,6 +1703,21 @@ async function setupBotCommands() {
       { command: 'start', description: 'بدء التشغيل وعرض دليل الاستخدام' },
     ],
   });
+
+  // تفعيل زر القائمة الجانبي الرسمي (Menu Button) لفتح لوحة التحليل بضغطة واحدة بتوقيع Telegram initData
+  if (WEBHOOK_BASE_URL.startsWith('https://')) {
+    try {
+      await tgCall('setChatMenuButton', {
+        menu_button: {
+          type: 'web_app',
+          text: '📊 التحليل',
+          web_app: { url: `${WEBHOOK_BASE_URL}/dashboard` },
+        },
+      });
+    } catch (err) {
+      console.error('Failed to set chat menu button:', err.message);
+    }
+  }
 }
 
 function detectAccountCode(text, fallback = 'cash') {
@@ -1668,8 +1905,7 @@ async function showQuickItemOrAmountPrompt(chatId, messageId, accCode, categoryI
 
 async function promptExpenseAmount(chatId, messageId, accCode, cat, selectedItem) {
   const requireNote = !selectedItem && Boolean(cat.require_note);
-
-  setSession(chatId, {
+  const sessionData = {
     step: 'WAIT_EXPENSE_AMOUNT',
     accCode,
     categoryId: cat.id,
@@ -1677,25 +1913,10 @@ async function promptExpenseAmount(chatId, messageId, accCode, cat, selectedItem
     sortName: cat.sort_name,
     selectedItem: selectedItem || null,
     requireNote,
-  });
-
-  const lines = [
-    `الحساب: ${accountLabel(accCode)}`,
-    `البند: ${cat.category_name} -> ${cat.sort_name}`,
-  ];
-  if (selectedItem) {
-    lines.push(`الصنف: ${selectedItem}`);
-    lines.push('', 'الخطوة الأخيرة — اكتب المبلغ بالأرقام الآن (ويمكنك إضافة ملاحظة اختيارية، مثل: 250 أو 250 شهر ديسمبر):');
-  } else if (requireNote) {
-    lines.push('', '⚠️ هذا البند يتطلب وصفاً واضحاً حتى لا تبقى العملية مجهولة.');
-    lines.push('اكتب المبلغ وبجانبه وصف الصنف الآن (مثال: 350 تغيير خلاط المطبخ):');
-  } else {
-    lines.push('', 'الخطوة الأخيرة — اكتب المبلغ بالأرقام الآن (ومعاه اسم الصنف اختيارياً، مثل: 150 أو 150 طماطم وخيار):');
-  }
-
-  await editOrSend(chatId, messageId, lines.join('\n'), {
-    inline_keyboard: [[{ text: '❌ إلغاء', callback_data: 'wiz_cancel' }]],
-  });
+    dateKey: getDateKey(),
+  };
+  setSession(chatId, sessionData);
+  await renderWizardAmountPrompt(chatId, messageId, sessionData);
 }
 
 /* =========================================================
@@ -1789,6 +2010,7 @@ async function showExpenseEditCard(chatId, expId, editMessageId = null, statusBa
         { text: '💳 تغيير الحساب', callback_data: `ed_acc:${exp.id}` },
       ],
       [
+        { text: '📅 تغيير التاريخ', callback_data: `ed_date:${exp.id}` },
         { text: '🗑️ حذف وإرجاع الرصيد', callback_data: `undo_exp:${exp.id}` },
       ],
       [
@@ -1912,6 +2134,64 @@ async function showEditAccountPicker(chatId, messageId, expId) {
         ],
       ],
     }
+  );
+}
+
+async function showEditDatePicker(chatId, messageId, expId) {
+  const exp = await fetchExpenseDetail(expId);
+  if (!exp) return;
+
+  const currDate = getDateKey(new Date(exp.spent_at));
+  const d0 = shiftCairoDateKey(0);
+  const d1 = shiftCairoDateKey(-1);
+  const d2 = shiftCairoDateKey(-2);
+  const d3 = shiftCairoDateKey(-3);
+
+  await editOrSend(
+    chatId,
+    messageId,
+    [
+      `📅 تغيير تاريخ المصروف (#${exp.id} — ${exp.item_name})`,
+      `• التاريخ الحالي: ${currDate} (الشهر: ${exp.month_key})`,
+      '',
+      'اختر التاريخ الصحيح (وسيُحدَّث الشهر المحاسبي تلقائياً):',
+    ].join('\n'),
+    {
+      inline_keyboard: [
+        [
+          { text: `اليوم (${d0.slice(5)})`, callback_data: `ed_dateset:${exp.id}:0` },
+          { text: `أمس (${d1.slice(5)})`, callback_data: `ed_dateset:${exp.id}:-1` },
+        ],
+        [
+          { text: `أول أمس (${d2.slice(5)})`, callback_data: `ed_dateset:${exp.id}:-2` },
+          { text: `من 3 أيام (${d3.slice(5)})`, callback_data: `ed_dateset:${exp.id}:-3` },
+        ],
+        [
+          { text: '✍️ كتابة تاريخ محدد يدوياً', callback_data: `ed_dateman:${exp.id}` },
+        ],
+        [
+          { text: '⬅️ رجوع لبطاقة المصروف', callback_data: `ed_open:${exp.id}` },
+        ],
+      ],
+    }
+  );
+}
+
+async function applyExpenseDateChange(chatId, messageId, expId, newDateKey) {
+  const dt = buildCairoTimestampForDateKey(newDateKey);
+  const res = await pool.query(
+    'UPDATE expenses SET spent_at = $1, month_key = $2 WHERE id = $3 RETURNING id',
+    [dt.timestampIso, dt.monthKey, expId]
+  );
+  if (res.rows.length === 0) {
+    await sendMessage(chatId, 'المصروف غير موجود.');
+    return;
+  }
+  await showExpenseEditCard(
+    chatId,
+    expId,
+    messageId,
+    `✅ تم تعديل التاريخ إلى ${dt.dateKey} (الشهر المحاسبي: ${dt.monthKey}).`
   );
 }
 
@@ -2196,9 +2476,9 @@ async function showTransferToSelection(chatId, messageId, fromCode) {
    عمليات الحفظ المحاسبية (ACID Transactions)
    ========================================================= */
 
-async function saveExpenseTransaction({ chatId, accCode, categoryId, amount, itemName, rawMessage }) {
-  const nowParts = getCairoNowParts();
-  const monthKey = nowParts.monthKey;
+async function saveExpenseTransaction({ chatId, accCode, categoryId, amount, itemName, rawMessage, dateKey = null }) {
+  const dt = buildCairoTimestampForDateKey(dateKey);
+  const monthKey = dt.monthKey;
   const client = await pool.connect();
 
   try {
@@ -2227,9 +2507,9 @@ async function saveExpenseTransaction({ chatId, accCode, categoryId, amount, ite
 
     const insRes = await client.query(
       `INSERT INTO expenses (account_id, category_id, item_name, expense_type, amount, is_leak_candidate, raw_message, month_key, spent_at)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, NOW())
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
        RETURNING id`,
-      [acc.id, cat.id, finalItem, cat.default_expense_type, amount, isLeak, rawMessage, monthKey]
+      [acc.id, cat.id, finalItem, cat.default_expense_type, amount, isLeak, rawMessage, monthKey, dt.timestampIso]
     );
     const expId = insRes.rows[0].id;
 
@@ -2242,12 +2522,15 @@ async function saveExpenseTransaction({ chatId, accCode, categoryId, amount, ite
     await client.query('COMMIT');
 
     const lines = [
-      `✅ تم حفظ المصروف (#${expId}): ${formatMoney(amount)} (${nowParts.dateKey})`,
+      `✅ تم حفظ المصروف (#${expId}): ${formatMoney(amount)} (${dt.dateKey})`,
       `• الصنف: ${finalItem}`,
       `• التصنيف: ${cat.category_name} -> ${cat.sort_name}`,
       `• النوع: ${formatExpenseType(cat.default_expense_type)}`,
       `• الحساب: ${acc.name} (المتبقي: ${formatMoney(newBalance)})`,
     ];
+    if (monthKey !== getMonthKey()) {
+      lines.push(`• الشهر المحاسبي: ${monthKey}`);
+    }
 
     if (isLeak) {
       lines.push('⚠️ ملاحظة: مصنف كمرشح تسريب مالي صغير (كمالي < 150 ج.م).');
@@ -2277,9 +2560,9 @@ async function saveExpenseTransaction({ chatId, accCode, categoryId, amount, ite
   }
 }
 
-async function saveIncomeTransaction({ chatId, accCode, amount, sourceName }) {
-  const nowParts = getCairoNowParts();
-  const monthKey = nowParts.monthKey;
+async function saveIncomeTransaction({ chatId, accCode, amount, sourceName, dateKey = null }) {
+  const dt = buildCairoTimestampForDateKey(dateKey);
+  const monthKey = dt.monthKey;
   const client = await pool.connect();
 
   try {
@@ -2298,8 +2581,8 @@ async function saveIncomeTransaction({ chatId, accCode, amount, sourceName }) {
 
     const finalSource = (sourceName || '').trim() || 'دخل منزل';
     const insRes = await client.query(
-      'INSERT INTO income_entries (account_id, source_name, amount, month_key, received_at) VALUES ($1, $2, $3, $4, NOW()) RETURNING id',
-      [acc.id, finalSource, amount, monthKey]
+      'INSERT INTO income_entries (account_id, source_name, amount, month_key, received_at) VALUES ($1, $2, $3, $4, $5) RETURNING id',
+      [acc.id, finalSource, amount, monthKey, dt.timestampIso]
     );
     const incId = insRes.rows[0].id;
 
@@ -2310,14 +2593,19 @@ async function saveIncomeTransaction({ chatId, accCode, amount, sourceName }) {
 
     await client.query('COMMIT');
 
+    const incLines = [
+      `✅ تم تسجيل دخل: ${formatMoney(amount)} (${dt.dateKey})`,
+      `• المصدر: ${finalSource}`,
+      `• الحساب: ${acc.name}`,
+      `• الرصيد الجديد: ${formatMoney(upd.rows[0].current_balance)}`,
+    ];
+    if (monthKey !== getMonthKey()) {
+      incLines.push(`• الشهر المحاسبي: ${monthKey}`);
+    }
+
     await tgCall('sendMessage', {
       chat_id: chatId,
-      text: [
-        `✅ تم تسجيل دخل: ${formatMoney(amount)} (${nowParts.dateKey})`,
-        `• المصدر: ${finalSource}`,
-        `• الحساب: ${acc.name}`,
-        `• الرصيد الجديد: ${formatMoney(upd.rows[0].current_balance)}`,
-      ].join('\n'),
+      text: incLines.join('\n'),
       reply_markup: {
         inline_keyboard: [
           [{ text: '❌ إلغاء هذا الدخل', callback_data: `undo_inc:${incId}` }],
@@ -2333,9 +2621,9 @@ async function saveIncomeTransaction({ chatId, accCode, amount, sourceName }) {
   }
 }
 
-async function saveTransferTransaction({ chatId, fromCode, toCode, amount, reason }) {
-  const nowParts = getCairoNowParts();
-  const monthKey = nowParts.monthKey;
+async function saveTransferTransaction({ chatId, fromCode, toCode, amount, reason, dateKey = null }) {
+  const dt = buildCairoTimestampForDateKey(dateKey);
+  const monthKey = dt.monthKey;
   const client = await pool.connect();
 
   try {
@@ -2365,8 +2653,8 @@ async function saveTransferTransaction({ chatId, fromCode, toCode, amount, reaso
 
     const finalReason = (reason || '').trim() || `تحويل من ${fromAcc.name} إلى ${toAcc.name}`;
     const insRes = await client.query(
-      'INSERT INTO transfers (from_account_id, to_account_id, amount, transfer_reason, month_key, transferred_at) VALUES ($1, $2, $3, $4, $5, NOW()) RETURNING id',
-      [fromAcc.id, toAcc.id, amount, finalReason, monthKey]
+      'INSERT INTO transfers (from_account_id, to_account_id, amount, transfer_reason, month_key, transferred_at) VALUES ($1, $2, $3, $4, $5, $6) RETURNING id',
+      [fromAcc.id, toAcc.id, amount, finalReason, monthKey, dt.timestampIso]
     );
     const trId = insRes.rows[0].id;
 
@@ -2381,14 +2669,19 @@ async function saveTransferTransaction({ chatId, fromCode, toCode, amount, reaso
 
     await client.query('COMMIT');
 
+    const trLines = [
+      `✅ تم تسجيل التحويل: ${formatMoney(amount)} (${dt.dateKey})`,
+      `• من: ${fromAcc.name} (المتبقي: ${formatMoney(updFrom.rows[0].current_balance)})`,
+      `• إلى: ${toAcc.name} (الجديد: ${formatMoney(updTo.rows[0].current_balance)})`,
+      `• السبب: ${finalReason}`,
+    ];
+    if (monthKey !== getMonthKey()) {
+      trLines.push(`• الشهر المحاسبي: ${monthKey}`);
+    }
+
     await tgCall('sendMessage', {
       chat_id: chatId,
-      text: [
-        `✅ تم تسجيل التحويل: ${formatMoney(amount)} (${nowParts.dateKey})`,
-        `• من: ${fromAcc.name} (المتبقي: ${formatMoney(updFrom.rows[0].current_balance)})`,
-        `• إلى: ${toAcc.name} (الجديد: ${formatMoney(updTo.rows[0].current_balance)})`,
-        `• السبب: ${finalReason}`,
-      ].join('\n'),
+      text: trLines.join('\n'),
       reply_markup: {
         inline_keyboard: [
           [{ text: '❌ إلغاء هذا التحويل', callback_data: `undo_tr:${trId}` }],
@@ -2440,12 +2733,13 @@ async function sendHelp(chatId) {
   await sendMessage(
     chatId,
     [
-      '🏠 نظام إدارة مصاريف المنزل (النسخة التفصيلية v3.2.1 + Mini App)',
+      '🏠 نظام إدارة مصاريف المنزل (النسخة التفصيلية v3.3 + Mini App)',
       `التاريخ: ${now.dateKey} | الشهر المحاسبي: ${now.monthKey} (توقيت القاهرة)`,
       '',
       'الأزرار الرئيسية:',
       '• ➕ تسجيل مصروف: الحساب ← الفئة ← البند التفصيلي ← الصنف ← المبلغ.',
-      '• ✏️ تعديل مصروف: تعديل التصنيف أو الاسم أو المبلغ أو الحساب لأي عملية مسجلة.',
+      '• ✏️ تعديل مصروف: تعديل التصنيف أو الاسم أو المبلغ أو الحساب أو التاريخ لأي عملية مسجلة.',
+      '• 📅 التسجيل بتاريخ سابق: اختر «أمس / أول أمس / تاريخ آخر» أو اكتب التاريخ مع المبلغ (مثل: 250 أمس فراخ أو 180 11/12).',
       '• 📈 لوحة التحليل: فتح الدائرة التفاعلية وجدول التحليل داخل تليجرام مباشرة.',
       '• 📊 ملخص الشهر: تقرير نصي سريع + تفصيل الفئات + زر اللوحة التفاعلية.',
       '• 💰 تسجيل دخل / 🔄 تحويل بين الحسابات: معالج أزرار كامل مع زر إلغاء.',
@@ -2994,6 +3288,86 @@ async function handleCallbackQuery(cq) {
       return;
     }
 
+    if (data.startsWith('ed_date:')) {
+      const expId = parseEntityId(data.split(':')[1]);
+      if (!expId) return;
+      await showEditDatePicker(chatId, messageId, expId);
+      await tgCall('answerCallbackQuery', { callback_query_id: cq.id });
+      return;
+    }
+
+    if (data.startsWith('ed_dateset:')) {
+      const [, expIdRaw, offsetRaw] = data.split(':');
+      const expId = parseEntityId(expIdRaw);
+      const offset = parseInt(offsetRaw, 10);
+      if (!expId || Number.isNaN(offset)) return;
+      await applyExpenseDateChange(chatId, messageId, expId, shiftCairoDateKey(offset));
+      await tgCall('answerCallbackQuery', { callback_query_id: cq.id, text: 'تم تحديث التاريخ' });
+      return;
+    }
+
+    if (data.startsWith('ed_dateman:')) {
+      const expId = parseEntityId(data.split(':')[1]);
+      if (!expId) return;
+      setSession(chatId, { step: 'WAIT_EDIT_DATE', expId });
+      await editOrSend(
+        chatId,
+        messageId,
+        `📅 اكتب التاريخ الصحيح للمصروف (#${expId}) الآن:\nأمثلة: 11/12 أو 2026-12-11 أو أمس أو من 4 أيام`,
+        { inline_keyboard: [[{ text: '⬅️ رجوع', callback_data: `ed_date:${expId}` }]] }
+      );
+      await tgCall('answerCallbackQuery', { callback_query_id: cq.id });
+      return;
+    }
+
+    if (data.startsWith('wiz_date:')) {
+      const arg = data.split(':')[1];
+      const session = getSession(chatId);
+      if (!session) {
+        await tgCall('answerCallbackQuery', { callback_query_id: cq.id, text: 'انتهت الجلسة، ابدأ من جديد' });
+        return;
+      }
+
+      if (arg === 'custom') {
+        const returnStep = session.step === 'WAIT_WIZ_CUSTOM_DATE' ? session.returnStep : session.step;
+        setSession(chatId, { ...session, returnStep, step: 'WAIT_WIZ_CUSTOM_DATE' });
+        await editOrSend(
+          chatId,
+          messageId,
+          '📅 اكتب تاريخ العملية الآن:\nأمثلة: 10/12 أو 2026-12-10 أو من 4 أيام أو أمس',
+          { inline_keyboard: [[{ text: '⬅️ رجوع للمبلغ', callback_data: 'wiz_date:back' }]] }
+        );
+        await tgCall('answerCallbackQuery', { callback_query_id: cq.id });
+        return;
+      }
+
+      if (arg === 'back') {
+        const restored = { ...session, step: session.returnStep || session.step };
+        delete restored.returnStep;
+        setSession(chatId, restored);
+        await renderWizardAmountPrompt(chatId, messageId, restored);
+        await tgCall('answerCallbackQuery', { callback_query_id: cq.id });
+        return;
+      }
+
+      const offset = parseInt(arg, 10);
+      if (!Number.isNaN(offset)) {
+        const updated = {
+          ...session,
+          step: session.step === 'WAIT_WIZ_CUSTOM_DATE' ? session.returnStep : session.step,
+          dateKey: shiftCairoDateKey(offset),
+        };
+        delete updated.returnStep;
+        setSession(chatId, updated);
+        await renderWizardAmountPrompt(chatId, messageId, updated);
+        await tgCall('answerCallbackQuery', {
+          callback_query_id: cq.id,
+          text: `التاريخ: ${updated.dateKey}`,
+        });
+      }
+      return;
+    }
+
     if (data.startsWith('sum_cats:')) {
       const monthKey = data.split(':')[1];
       await showSummaryCategoriesMenu(chatId, messageId, monthKey);
@@ -3019,19 +3393,14 @@ async function handleCallbackQuery(cq) {
       const [, accCode, srcKey] = data.split(':');
       const presetSource = srcKey === 'custom' ? null : INCOME_PRESETS[parseInt(srcKey, 10)] || null;
 
-      setSession(chatId, {
+      const sessionData = {
         step: 'WAIT_INCOME_AMOUNT',
         accCode,
         sourceName: presetSource,
-      });
-
-      const promptLine = presetSource
-        ? `المصدر: ${presetSource}\n\nالخطوة 3 من 3 — اكتب مبلغ الدخل بالأرقام الآن (مثل: 5000):`
-        : 'الخطوة 3 من 3 — اكتب مبلغ الدخل وبجانبه اسم المصدر الآن (مثل: 3500 عمولة تصميم):';
-
-      await editOrSend(chatId, messageId, `الحساب: ${accountLabel(accCode)}\n${promptLine}`, {
-        inline_keyboard: [[{ text: '❌ إلغاء', callback_data: 'wiz_cancel' }]],
-      });
+        dateKey: getDateKey(),
+      };
+      setSession(chatId, sessionData);
+      await renderWizardAmountPrompt(chatId, messageId, sessionData);
       await tgCall('answerCallbackQuery', { callback_query_id: cq.id });
       return;
     }
@@ -3045,23 +3414,14 @@ async function handleCallbackQuery(cq) {
 
     if (data.startsWith('tr_to:')) {
       const [, fromCode, toCode] = data.split(':');
-      setSession(chatId, {
+      const sessionData = {
         step: 'WAIT_TRANSFER_AMOUNT',
         fromCode,
         toCode,
-      });
-
-      await editOrSend(
-        chatId,
-        messageId,
-        [
-          `من: ${accountLabel(fromCode)}`,
-          `إلى: ${accountLabel(toCode)}`,
-          '',
-          'الخطوة 3 من 3 — اكتب مبلغ التحويل بالأرقام الآن (ويمكنك كتابة السبب اختيارياً، مثل: 2000 سحب مصروف البيت):',
-        ].join('\n'),
-        { inline_keyboard: [[{ text: '❌ إلغاء', callback_data: 'wiz_cancel' }]] }
-      );
+        dateKey: getDateKey(),
+      };
+      setSession(chatId, sessionData);
+      await renderWizardAmountPrompt(chatId, messageId, sessionData);
       await tgCall('answerCallbackQuery', { callback_query_id: cq.id });
       return;
     }
@@ -3298,11 +3658,47 @@ async function handleMessage(msg) {
       return;
     }
 
-    const { amount, note } = extractAmountAndNote(text);
+    if (session.step === 'WAIT_EDIT_DATE') {
+      const { dateKey, error } = extractDateFromText(text, true);
+      if (error || !dateKey) {
+        await sendMessage(
+          chatId,
+          `⚠️ ${error || 'لم أتعرف على التاريخ.'}\nاكتب التاريخ بصيغة مثل: 11/12 أو 2026-12-11 أو أمس أو من 3 أيام.`
+        );
+        return;
+      }
+      clearSession(chatId);
+      await applyExpenseDateChange(chatId, null, session.expId, dateKey);
+      return;
+    }
+
+    if (session.step === 'WAIT_WIZ_CUSTOM_DATE') {
+      const { dateKey, error } = extractDateFromText(text, true);
+      if (error || !dateKey) {
+        await sendMessage(
+          chatId,
+          `⚠️ ${error || 'لم أتعرف على التاريخ.'}\nاكتب التاريخ بصيغة مثل: 10/12 أو 2026-12-10 أو أمس أو من 4 أيام.`
+        );
+        return;
+      }
+      const restored = { ...session, step: session.returnStep, dateKey };
+      delete restored.returnStep;
+      setSession(chatId, restored);
+      await renderWizardAmountPrompt(chatId, null, restored);
+      return;
+    }
+
+    const { amount, note, dateKey: inlineDateKey, dateError } = extractAmountDateAndNote(text);
+    if (dateError) {
+      await sendMessage(chatId, `⚠️ ${dateError}\nأعد كتابة المبلغ والتاريخ بصيغة صحيحة (مثل: 250 11/12 أو 250 أمس).`);
+      return;
+    }
     if (!amount || amount <= 0 || amount > 100000000) {
       await sendMessage(chatId, 'من فضلك اكتب مبلغاً صحيحاً أكبر من صفر (مثل: 150 أو ١٥٠)، أو اضغط إلغاء.');
       return;
     }
+
+    const chosenDateKey = inlineDateKey || session.dateKey || getDateKey();
 
     if (session.step === 'WAIT_EXPENSE_AMOUNT') {
       if (session.requireNote && !note) {
@@ -3329,7 +3725,8 @@ async function handleMessage(msg) {
         categoryId: session.categoryId,
         amount,
         itemName: finalItem,
-        rawMessage: `[Wizard v3.2.1] ${amount} ${finalItem} (${session.accCode})`,
+        rawMessage: `[Wizard v3.3] ${amount} ${finalItem} (${session.accCode}) [${chosenDateKey}]`,
+        dateKey: chosenDateKey,
       });
       return;
     }
@@ -3342,6 +3739,7 @@ async function handleMessage(msg) {
         accCode: session.accCode,
         amount,
         sourceName: note || session.sourceName || 'دخل منزل',
+        dateKey: chosenDateKey,
       });
       return;
     }
@@ -3353,6 +3751,7 @@ async function handleMessage(msg) {
         toCode: session.toCode,
         amount,
         reason: note,
+        dateKey: chosenDateKey,
       });
       return;
     }
@@ -3360,13 +3759,18 @@ async function handleMessage(msg) {
 
   if (text.startsWith('/')) return;
 
-  const normalized = normalizeNumerals(text);
+  const { dateKey: quickDateKey, error: quickDateErr, cleanedText: cleanedQuick } = extractDateFromText(text, false);
+  const normalized = cleanedQuick || normalizeNumerals(text);
 
   if (normalized.startsWith('تحويل')) {
+    if (quickDateErr) {
+      await sendMessage(chatId, `⚠️ ${quickDateErr}`);
+      return;
+    }
     const parts = normalized.split(/\s+/);
     const amount = parseFloat(parts[1]);
     if (!amount || amount <= 0) {
-      await sendMessage(chatId, 'صيغة التحويل: تحويل <المبلغ> <من: بنك/كاش/محفظة/مدخرات> <إلى: بنك/كاش/محفظة/مدخرات> <السبب>');
+      await sendMessage(chatId, 'صيغة التحويل: تحويل <المبلغ> <من: بنك/كاش/محفظة/مدخرات> <إلى: بنك/كاش/محفظة/مدخرات> <السبب> [تاريخ اختياري]');
       return;
     }
     const fromCode = detectAccountCode(parts[2], null);
@@ -3376,20 +3780,24 @@ async function handleMessage(msg) {
       return;
     }
     const reason = parts.slice(4).join(' ');
-    await saveTransferTransaction({ chatId, fromCode, toCode, amount, reason });
+    await saveTransferTransaction({ chatId, fromCode, toCode, amount, reason, dateKey: quickDateKey });
     return;
   }
 
   if (normalized.startsWith('دخل')) {
+    if (quickDateErr) {
+      await sendMessage(chatId, `⚠️ ${quickDateErr}`);
+      return;
+    }
     const parts = normalized.split(/\s+/);
     const amount = parseFloat(parts[1]);
     if (!amount || amount <= 0) {
-      await sendMessage(chatId, 'صيغة الدخل: دخل <المبلغ> <الحساب: بنك/كاش/محفظة> <المصدر>');
+      await sendMessage(chatId, 'صيغة الدخل: دخل <المبلغ> <الحساب: بنك/كاش/محفظة> <المصدر> [تاريخ اختياري]');
       return;
     }
     const accCode = detectAccountCode(parts[2], detectAccountCode(normalized, 'cash'));
     const sourceName = parts.slice(3).join(' ') || 'دخل منزل';
-    await saveIncomeTransaction({ chatId, accCode, amount, sourceName });
+    await saveIncomeTransaction({ chatId, accCode, amount, sourceName, dateKey: quickDateKey });
     return;
   }
 
@@ -3443,7 +3851,7 @@ function startHttpServer() {
       res.end(
         JSON.stringify({
           status: 'ok',
-          version: 'v3.2.1',
+          version: 'v3.3',
           migrated: migrationDone,
           miniApp: WEBHOOK_BASE_URL ? `${WEBHOOK_BASE_URL}/dashboard` : 'local',
           mode: WEBHOOK_BASE_URL ? 'webhook' : 'polling',
@@ -3548,7 +3956,7 @@ async function pollLoop() {
   }
 
   let offset = 0;
-  console.log('House expenses bot v3.2.1 running in LOCAL POLLING mode...');
+  console.log('House expenses bot v3.3 running in LOCAL POLLING mode...');
   while (true) {
     try {
       const updates = await tgCall('getUpdates', { offset, timeout: 30 });
@@ -3570,7 +3978,7 @@ async function registerWebhookWithRetry(webhookEndpoint, retries = 5) {
         url: webhookEndpoint,
         secret_token: WEBHOOK_SECRET,
       });
-      console.log(`House expenses bot v3.2.1 running in WEBHOOK mode: ${webhookEndpoint}`);
+      console.log(`House expenses bot v3.3 running in WEBHOOK mode: ${webhookEndpoint}`);
       return;
     } catch (err) {
       console.error(`setWebhook attempt ${attempt}/${retries} failed:`, err.message);
